@@ -1,0 +1,223 @@
+package io.github.gcbond.openhc.platform.bluetooth
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import io.github.gcbond.openhc.platform.wifi.E01RootShell
+
+/**
+ * 车机自己的蓝牙地址：一条路一条路地试，第一个能用的就用。
+ *
+ * E01 在设置里显示蓝牙地址"不可用"（ECARX 蓝牙栈），常规应用拿不到地址
+ * （安卓 6.0 起 `BluetoothAdapter.getAddress()` 返回占位地址 `02:00:00:00:00:00`）。
+ * 这台车机上的几条路，从快到慢、从不需要权限到需要 root：
+ *
+ * 1. 系统 `getprop` 属性：`persist.sys.bt_addr`、`persist.service.bdroid.bdaddr`、
+ *    `ro.boot.btmacaddr`、`ro.bluetooth.address`——有的厂商把地址写在属性里，
+ *    普通应用通过反射 `SystemProperties.get` 就能读。
+ * 2. `Settings.Secure "bluetooth_address"`：系统设置表里的蓝牙地址，
+ *    普通应用可读（DiPlay-Geely-E01 在星瑞上验证过）。
+ * 3. `BluetoothAdapter.getAddress()`：安卓 5.1 上**能读真实地址**，6.0 起返回占位地址——
+ *    对 E01（5.1）正好适用；加上反射版本（部分厂商栈把它藏在反射接口里）。
+ * 4. 文件系统：`/sys/class/bluetooth/<iface>/address`、`/proc/bluetooth/info`，
+ *    普通应用读不进 `/sys`，但 root 能读。
+ * 5. root 跑 `hcitool dev`、`getprop`、读 `/sys/class/bluetooth/hci0/address`——
+ *    最后一条路：通过 [E01RootShell]（ExtraUtilsService binder 后门）以 root 执行。
+ *
+ * 拿到的地址要过滤掉占位值：`00:00:00:00:00:00`、`02:00:00:00:00:00`、全 F。
+ *
+ * 参考实现：
+ * - DiPlay-Geely-E01（GPL-3.0，星瑞 E01）：试 `BluetoothAdapter.address` + `Settings.Secure "bluetooth_address"`，
+ *   过滤 `02:00:00:00:00:*`。**实车验证过这两条路在星瑞 E01 上能拿到地址。**
+ * - OpenHC 上游：只读 `persist.sys.bt_addr`，没覆盖到 ECARX 栈。
+ */
+@SuppressLint("MissingPermission", "PrivateApi")
+object BluetoothAddressProbe {
+    private const val TAG = "OpenHC-BT-Addr"
+
+    /** 占位地址：蓝牙芯片没回应、系统没初始化、或厂商栈给的假值。 */
+    private val PLACEHOLDERS = setOf(
+        "00:00:00:00:00:00",
+        "02:00:00:00:00:00",
+        "FF:FF:FF:FF:FF:FF",
+    )
+
+    /** 调用方按这个顺序试；[resolve] 把它们都跑一遍。 */
+    private val STEPS = listOf(
+        ::fromBluetoothServiceInternal,
+        ::fromSystemProperties,
+        ::fromSecureSettings,
+        ::fromAdapter,
+        ::fromSysClassViaRoot,
+        ::fromHcitoolViaRoot,
+    )
+
+    /** 全自动找车机蓝牙地址；找不到返回 null。 */
+    fun resolve(context: Context): String? {
+        for (step in STEPS) {
+            val result = runCatching { step(context) }.getOrNull()
+            if (result != null) {
+                Log.i(TAG, "蓝牙地址来自 ${result.first}: ${result.second}")
+                return result.second
+            }
+        }
+        Log.w(TAG, "所有路径都拿不到有效蓝牙地址")
+        return null
+    }
+
+    // 1. 蓝牙服务内部接口（LinkeZhang 实测：某车机只有这条路读到真地址）
+    //    反射 BluetoothAdapter.mService（IBluetooth）→ getAddress()
+    //    字段名 mService 从安卓 4.2 到 13 都没改过。
+    @SuppressLint("PrivateApi", "HardwareIds")
+    private fun fromBluetoothServiceInternal(context: Context): Pair<String, String>? = try {
+        val adapter = Class.forName("android.bluetooth.BluetoothAdapter")
+            .getMethod("getDefaultAdapter").invoke(null) ?: return null
+        val serviceField = adapter.javaClass.getDeclaredField("mService").apply { isAccessible = true }
+        val service = serviceField.get(adapter) ?: return null
+        val getAddress = Class.forName("android.bluetooth.IBluetooth").getMethod("getAddress")
+        val raw = (getAddress.invoke(service) as? String)?.takeIf { it.isNotBlank() } ?: return null
+        val normalized = BluetoothAddressValidation.normalize(raw) ?: return null
+        "bluetooth-service-internal" to normalized
+    } catch (_: ReflectiveOperationException) {
+        null
+    } catch (_: RuntimeException) {
+        null
+    } catch (_: LinkageError) {
+        null
+    }
+
+    // 2. 系统属性——LinkeZhang 验证过的完整列表（含德赛西威 persist.vehicle.bt.mac_addr）
+    private val PROPERTY_KEYS = listOf(
+        "persist.sys.bt_addr",
+        "persist.vehicle.bt.mac_addr",
+        "persist.vendor.bt.bdaddr",
+        "persist.bluetooth.bdaddr",
+        "ro.bt.bdaddr_path_addr",
+        "persist.service.bdroid.bdaddr",
+        "ro.boot.btmacaddr",
+        "persist.sys.bt.mac",
+        "ro.bt.bdaddr",
+        "persist.bt.mac",
+        "ro.bt.mac",
+        "ro.bluetooth.address",
+        "ro.vendor.bt.bdaddr",
+        "persist.radio.btmacaddr",
+        "persist.vendor.qcom.bluetooth.bdaddr",
+        "ro.product.bt.address",
+    )
+
+    private fun fromSystemProperties(context: Context): Pair<String, String>? {
+        for (key in PROPERTY_KEYS) {
+            val value = readSystemProperty(key) ?: continue
+            val normalized = BluetoothAddressValidation.normalize(value) ?: continue
+            return "property:$key" to normalized
+        }
+        return null
+    }
+
+    private fun readSystemProperty(key: String): String? = try {
+        val cls = Class.forName("android.os.SystemProperties")
+        val get = cls.getMethod("get", String::class.java)
+        (get.invoke(null, key) as? String)?.takeIf { it.isNotBlank() }
+    } catch (_: Throwable) {
+        null
+    }
+
+    // 3. Settings.Global + Settings.Secure——DiPlay 在星瑞 E01 上验证过 Settings.Secure 能拿到
+    @SuppressLint("HardwareIds")
+    private fun fromSecureSettings(context: Context): Pair<String, String>? {
+        val keys = listOf("bluetooth_address", "bluetooth_address_upper")
+        for (key in keys) {
+            val global = try {
+                android.provider.Settings.Global.getString(context.contentResolver, key)
+            } catch (_: RuntimeException) {
+                null
+            }
+            if (!global.isNullOrBlank()) {
+                BluetoothAddressValidation.normalize(global)?.let { return "settings-global:$key" to it }
+            }
+            val secure = try {
+                Settings.Secure.getString(context.contentResolver, key)
+            } catch (_: RuntimeException) {
+                null
+            }
+            if (!secure.isNullOrBlank()) {
+                BluetoothAddressValidation.normalize(secure)?.let { return "settings-secure:$key" to it }
+            }
+        }
+        return null
+    }
+
+    // 3. BluetoothAdapter.getAddress()——安卓 5.1 能读真实地址
+    @SuppressLint("HardwareIds")
+    private fun fromAdapter(context: Context): Pair<String, String>? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return null // 6.0 起返回占位
+        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            ?: return null
+        val raw = try { adapter.address } catch (_: SecurityException) { return null }
+        val normalized = BluetoothAddressValidation.normalize(raw) ?: return null
+        return "adapter" to normalized
+    }
+
+    // 5. root 读 /sys/class/bluetooth/*/address
+    private fun fromSysClassViaRoot(context: Context): Pair<String, String>? {
+        if (!E01RootShell.isAvailable()) return null
+        val (rc, out) = E01RootShell.execute("cat /sys/class/bluetooth/*/address 2>/dev/null")
+        if (rc != 0) return null
+        val lines = out.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        for (line in lines) {
+            val normalized = BluetoothAddressValidation.normalize(line) ?: continue
+            // /sys/class/bluetooth 里可能有 hci0:controller、hci1:vendor 等多个接口，
+            // 第一个非占位的就是芯片地址。
+            return "root:/sys/class/bluetooth" to normalized
+        }
+        return null
+    }
+
+    // 6. root 跑 hcitool dev —— 输出里第一行是 hci0 的地址
+    private fun fromHcitoolViaRoot(context: Context): Pair<String, String>? {
+        if (!E01RootShell.isAvailable()) return null
+        val (rc, out) = E01RootShell.execute("hcitool dev 2>/dev/null")
+        if (rc != 0) return null
+        // 输出格式：
+        //   Devices:
+        //       hci0    11:22:33:44:55:66
+        val line = out.lines()
+            .map { it.trim() }
+            .firstOrNull { BluetoothAddressValidation.looksLikeAddress(it) }
+            ?: return null
+        val raw = line.split(Regex("\\s+")).lastOrNull() ?: return null
+        val normalized = BluetoothAddressValidation.normalize(raw) ?: return null
+        return "root:hcitool" to normalized
+    }
+}
+
+/** 蓝牙地址格式校验和归一化（大写、冒号分隔、过滤占位值）。 */
+private object BluetoothAddressValidation {
+    private val SHAPE = Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")
+    private val PLACEHOLDERS = setOf(
+        "00:00:00:00:00:00",
+        "02:00:00:00:00:00",
+        "FF:FF:FF:FF:FF:FF",
+    )
+
+    fun looksLikeAddress(text: String): Boolean = SHAPE.matches(text)
+
+    /** 接受 `AA:BB:CC:DD:EE:FF`、`AABBCCDDEEFF`、`AA-BB-CC-DD-EE-FF`；占位地址返回 null。 */
+    fun normalize(text: String?): String? {
+        val raw = text?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val withColons = when {
+            raw.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) -> raw
+            raw.matches(Regex("(?i)([0-9a-f]{2}-){5}[0-9a-f]{2}")) ->
+                raw.replace("-", ":")
+            raw.length == 12 && raw.matches(Regex("(?i)[0-9a-f]{12}")) ->
+                raw.chunked(2).joinToString(":")
+            else -> return null
+        }
+        val upper = withColons.uppercase()
+        return if (upper in PLACEHOLDERS) null else upper
+    }
+}
