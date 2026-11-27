@@ -43,10 +43,13 @@ internal object DeviceInfo {
             BluetoothAddressPolicy.normalize(fromProp)?.let { return it }
         }
         // E01 适配：系统属性读不到时，全自动探测（标准 API → Settings → 反射 → root）。
-        return bluetoothAddressCache ?: synchronized(BluetoothAddressProbeLock) {
+        // 不缓存 null：蓝牙没开时 mService 为 null，等蓝牙开了重试就能读到。
+        val cached = bluetoothAddressCache
+        if (cached != null) return cached
+        return synchronized(BluetoothAddressProbeLock) {
             bluetoothAddressCache ?: io.github.gcbond.openhc.platform.bluetooth.BluetoothAddressProbe
                 .resolve(appContext ?: return null)
-                .also { bluetoothAddressCache = it }
+                ?.also { bluetoothAddressCache = it }
         }
     }
 

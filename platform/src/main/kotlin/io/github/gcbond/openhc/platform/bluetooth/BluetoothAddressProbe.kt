@@ -52,6 +52,8 @@ object BluetoothAddressProbe {
         ::fromSecureSettings,
         ::fromAdapter,
         ::fromSysClassViaRoot,
+        ::fromBtConfigViaRoot,
+        ::fromBtSerialViaRoot,
         ::fromHcitoolViaRoot,
     )
 
@@ -170,11 +172,30 @@ object BluetoothAddressProbe {
         val lines = out.lines().map { it.trim() }.filter { it.isNotEmpty() }
         for (line in lines) {
             val normalized = BluetoothAddressValidation.normalize(line) ?: continue
-            // /sys/class/bluetooth 里可能有 hci0:controller、hci1:vendor 等多个接口，
-            // 第一个非占位的就是芯片地址。
             return "root:/sys/class/bluetooth" to normalized
         }
         return null
+    }
+
+    // 5b. root 读 /data/misc/bluedroid/bt_config.xml — E01 车机蓝牙组件 蓝牙栈的配置文件
+    private fun fromBtConfigViaRoot(context: Context): Pair<String, String>? {
+        if (!E01RootShell.isAvailable()) return null
+        val (rc, out) = E01RootShell.execute("cat /data/misc/bluedroid/bt_config.xml 2>/dev/null")
+        if (rc != 0) return null
+        // 在整个输出里搜 MAC 地址格式的字符串
+        val addrMatch = Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}").find(out) ?: return null
+        val normalized = BluetoothAddressValidation.normalize(addrMatch.value) ?: return null
+        return "root:bt_config.xml" to normalized
+    }
+
+    // 5c. root 通过 车机蓝牙组件 串口查地址：config.ini 定义发 DF 查地址，回 DB[addr:12]
+    private fun fromBtSerialViaRoot(context: Context): Pair<String, String>? {
+        if (!E01RootShell.isAvailable()) return null
+        val (rc, out) = E01RootShell.execute("echo -n DF > /dev/goc_serial 2>/dev/null; sleep 1; cat /dev/goc_serial 2>/dev/null")
+        if (rc != 0) return null
+        val addrMatch = Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}").find(out) ?: return null
+        val normalized = BluetoothAddressValidation.normalize(addrMatch.value) ?: return null
+        return "root:bt_serial" to normalized
     }
 
     // 6. root 跑 hcitool dev —— 输出里第一行是 hci0 的地址

@@ -53,14 +53,17 @@ import io.github.gcbond.openhc.startup.BootStartPolicy
 import io.github.gcbond.openhc.wireless.WirelessController
 import io.github.gcbond.openhc.wireless.WirelessPhase
 import io.github.gcbond.openhc.wireless.WirelessStartFlow
+import io.github.gcbond.openhc.wireless.WirelessNotice
+import io.github.gcbond.openhc.wireless.WirelessStep
 import io.github.gcbond.openhc.wireless.WirelessUiState
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Hashtable
 
 class MainActivity : AppCompatActivity() {
 
     private enum class StartKind { START, USB_ATTACHED, BOOT }
-    private enum class Screen { HOME, SETTINGS, PROJECTION, WIRELESS }
+    private enum class Screen { HOME, SETTINGS, PROJECTION, WIRELESS, DIAGNOSTICS }
 
     private lateinit var settings: AppSettings
     private var pendingStart: StartKind? = null
@@ -103,6 +106,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wiredStartBtn: Button
     private lateinit var wiredStopBtn: Button
     private lateinit var wirelessStatusText: TextView
+    private lateinit var btAddressStatusText: TextView
+    private lateinit var statusHistoryText: TextView
     private lateinit var wirelessPinText: TextView
     private lateinit var wirelessQrImage: ImageView
     private lateinit var wirelessStartBtn: Button
@@ -213,7 +218,22 @@ class MainActivity : AppCompatActivity() {
             text = "点「开始」后用车机蓝牙扫码连接。"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(0xCCFFFFFF.toInt())
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(4))
+        }
+        // 蓝牙地址状态行——车友一眼能看到地址有没有找到
+        btAddressStatusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0x99FFFFFF.toInt())
+            setPadding(0, 0, 0, dp(4))
+        }
+        // 关键步骤记录区——实时积累，出问题截图就能看到全过程
+        statusHistoryText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(0xAAFFD700.toInt())
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setBackgroundColor(0x33FFFFFF)
+            text = ""
         }
         wirelessPinText = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
@@ -237,17 +257,24 @@ class MainActivity : AppCompatActivity() {
         }
         homeLayout.addView(wirelessTitle)
         homeLayout.addView(wirelessStatusText)
+        homeLayout.addView(btAddressStatusText)
         homeLayout.addView(wirelessPinText)
         homeLayout.addView(wirelessQrImage)
         homeLayout.addView(wirelessStartBtn)
         homeLayout.addView(wirelessStopBtn)
+        homeLayout.addView(statusHistoryText)
 
         // Settings button
         settingsBtn = Button(this).apply {
             text = getString(R.string.action_settings)
             setOnClickListener { showScreen(Screen.SETTINGS) }
         }
+        val diagBtn = Button(this).apply {
+            text = "诊断"
+            setOnClickListener { showDiagnostics() }
+        }
         homeLayout.addView(settingsBtn)
+        homeLayout.addView(diagBtn)
         homeScroll.addView(homeLayout)
         flipper.addView(homeScroll, 0)
 
@@ -352,9 +379,119 @@ class MainActivity : AppCompatActivity() {
         settingsLayout.addView(backBtn)
         settingsScroll.addView(settingsLayout)
         flipper.addView(settingsScroll, 2)
+
+        // DIAGNOSTICS screen
+        val diagScroll = ScrollView(this)
+        val diagLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        diagTitleView = TextView(this).apply {
+            text = "诊断信息"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, dp(12))
+        }
+        diagTextView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(0xDDDDDDDD.toInt())
+            typeface = android.graphics.Typeface.MONOSPACE
+            text = "点下方按钮生成诊断报告…"
+        }
+        val diagGenBtn = Button(this).apply {
+            text = "生成诊断报告"
+            setOnClickListener { diagTextView.text = buildDiagnosticReport() }
+        }
+        val diagExportBtn = Button(this).apply {
+            text = "导出日志到文件"
+            setOnClickListener {
+                val result = io.github.gcbond.openhc.diagnostics.DiagnosticsExport.export(this@MainActivity)
+                val msg = when (result) {
+                    is io.github.gcbond.openhc.diagnostics.DiagnosticsExport.Result.Saved -> "已导出: ${result.location}"
+                    is io.github.gcbond.openhc.diagnostics.DiagnosticsExport.Result.Failed -> "导出失败: ${result.reason}"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+        val diagBackBtn = Button(this).apply {
+            text = getString(R.string.action_back)
+            setOnClickListener { showScreen(Screen.HOME) }
+        }
+        diagLayout.addView(diagTitleView)
+        diagLayout.addView(diagGenBtn)
+        diagLayout.addView(diagExportBtn)
+        diagLayout.addView(diagTextView)
+        diagLayout.addView(diagBackBtn)
+        diagScroll.addView(diagLayout)
+        flipper.addView(diagScroll, 3)
+    }
+
+    private lateinit var diagTitleView: TextView
+    private lateinit var diagTextView: TextView
+
+    private fun showDiagnostics() {
+        diagTextView.text = buildDiagnosticReport()
+        showScreen(Screen.DIAGNOSTICS)
+    }
+
+    private fun buildDiagnosticReport(): String {
+        val sb = StringBuilder()
+        val s = controller.state.value
+        val w = wireless.state.value
+        sb.appendLine("═══ 系统信息 ═══")
+        sb.appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        sb.appendLine("型号: ${Build.MANUFACTURER} / ${Build.MODEL}")
+        sb.appendLine("固件: ${Build.DISPLAY}")
+        sb.appendLine("内核: ${System.getProperty("os.version")}")
+        sb.appendLine()
+        sb.appendLine("═══ 应用信息 ═══")
+        sb.appendLine("版本: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        sb.appendLine("连接参数: ${if (IdentityLoader.load(this) is IdentityLoader.Result.Loaded) "已带" else "缺"}")
+        sb.appendLine()
+        sb.appendLine("═══ Root (ExtraUtilsService) ═══")
+        sb.appendLine("（见下方日志：root 命令执行结果）")
+        sb.appendLine()
+        sb.appendLine("═══ 蓝牙地址 ═══")
+        val btAddr = io.github.gcbond.openhc.connection.DeviceInfo.systemBluetoothAddress()
+        sb.appendLine("探测结果: ${btAddr ?: "未找到（需要手填）"}")
+        sb.appendLine("手填地址: ${settings.manualBluetoothAddress ?: "无"}")
+        sb.appendLine()
+        sb.appendLine("═══ 有线连接状态 ═══")
+        sb.appendLine("阶段: ${s.phase}")
+        sb.appendLine("步骤: ${s.step}")
+        sb.appendLine("连接码: ${s.pinCode ?: "无"}")
+        sb.appendLine("视频: ${if (s.video != null) "${s.video.width}x${s.video.height}@${s.video.fps}fps" else "无"}")
+        sb.appendLine("第一帧: ${s.firstFrame}")
+        sb.appendLine("通知: ${s.notice}")
+        sb.appendLine("尝试次数: ${s.attempt}")
+        sb.appendLine()
+        sb.appendLine("═══ 无线连接状态 ═══")
+        sb.appendLine("阶段: ${w.phase}")
+        sb.appendLine("步骤: ${w.step}")
+        sb.appendLine("二维码: ${if (w.qrCode != null) "已显示" else "无"}")
+        sb.appendLine("通知: ${w.notice}")
+        sb.appendLine()
+        sb.appendLine("═══ 最近日志（最后200行）═══")
+        sb.appendLine(readRecentLogs(200))
+        return sb.toString()
+    }
+
+    private fun readRecentLogs(maxLines: Int): String {
+        return try {
+            // 先把内存队列里的日志刷到文件，否则刚发生的连接日志还没写进去。
+            io.github.gcbond.openhc.diagnostics.LogRecorder.flush()
+            val dir = File(filesDir, io.github.gcbond.openhc.diagnostics.LogRecorder.DIR)
+            val logFile = File(dir, io.github.gcbond.openhc.diagnostics.LogRecorder.CURRENT)
+            if (!logFile.isFile) return "(日志文件不存在)"
+            logFile.readLines().takeLast(maxLines).joinToString("\n")
+        } catch (e: Exception) {
+            "(读日志失败: ${e.message})"
+        }
     }
 
     private fun observeState() {
+        // 启动时显示蓝牙地址状态
+        updateBtAddressStatus()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
@@ -427,6 +564,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateBtAddressStatus() {
+        val system = io.github.gcbond.openhc.connection.DeviceInfo.systemBluetoothAddress()
+        val manual = settings.manualBluetoothAddress
+        btAddressStatusText.text = when {
+            system != null -> "蓝牙地址：$system（自动探测）✓"
+            !manual.isNullOrBlank() -> "蓝牙地址：$manual（手填）"
+            else -> "蓝牙地址：未找到 ⚠ 请去设置页手填"
+        }
+    }
+
+    private val statusHistory = mutableListOf<String>()
+    private var lastWirelessPhase: WirelessPhase? = null
+
     private fun updateWirelessState(state: WirelessUiState) {
         wirelessStatusText.text = wirelessPhaseText(state)
         wirelessPinText.apply {
@@ -453,6 +603,25 @@ class MainActivity : AppCompatActivity() {
         wirelessStopBtn.visibility = if (active) View.VISIBLE else View.GONE
         if (state.phase == WirelessPhase.PROJECTING && state.projection.videoWidth > 0) {
             projectionView.setVideoSize(state.projection.videoWidth, state.projection.videoHeight)
+        }
+
+        // 关键步骤记录：状态变化时追加一行
+        if (state.phase != lastWirelessPhase) {
+            val time = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
+            val msg = when (state.phase) {
+                WirelessPhase.IDLE -> if (state.notice != null) "✗ ${formatWirelessNotice(state.notice).take(60)}" else null
+                WirelessPhase.PREPARING -> "▶ 准备中…"
+                WirelessPhase.WAITING_FOR_SCAN -> "✓ 二维码已显示（连接码 ${state.pinCode ?: "?"}）"
+                WirelessPhase.CONNECTING -> "▶ 手机已扫码，连接中…"
+                WirelessPhase.PROJECTING -> "✓ 投屏成功！"
+                WirelessPhase.STOPPING -> "▶ 断开中…"
+            }
+            if (msg != null) {
+                statusHistory.add("[$time] $msg")
+                if (statusHistory.size > 10) statusHistory.removeAt(0)
+                statusHistoryText.text = statusHistory.joinToString("\n")
+            }
+            lastWirelessPhase = state.phase
         }
     }
 
@@ -503,12 +672,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun wirelessPhaseText(state: WirelessUiState): String = when (state.phase) {
-        WirelessPhase.IDLE -> if (state.notice != null) state.notice.toString() else "点「开始」后用车机蓝牙扫码连接。"
-        WirelessPhase.PREPARING -> "正在准备…"
-        WirelessPhase.WAITING_FOR_SCAN -> "请用手机扫描二维码连接。"
-        WirelessPhase.CONNECTING -> "正在连接…"
-        WirelessPhase.PROJECTING -> "投屏中。"
+        WirelessPhase.IDLE -> if (state.notice != null) formatWirelessNotice(state.notice) else "点「开始」后用车机蓝牙扫码连接。"
+        WirelessPhase.PREPARING -> "正在准备：探测蓝牙地址、开启热点、开蓝牙监听…"
+        WirelessPhase.WAITING_FOR_SCAN -> "二维码已显示，请用手机扫码连接\n连接码：${state.pinCode ?: "?"}"
+        WirelessPhase.CONNECTING -> "手机已扫码，正在连接…\n${wirelessStepDetail(state.step)}"
+        WirelessPhase.PROJECTING -> "HiCar 投屏中"
         WirelessPhase.STOPPING -> "正在断开…"
+    }
+
+    private fun wirelessStepDetail(step: WirelessStep?): String = when (step) {
+        null -> ""
+        WirelessStep.BLUETOOTH_HANDSHAKE -> "蓝牙握手"
+        WirelessStep.WAITING_AUTH -> "等待认证"
+        WirelessStep.CONFIRM_ON_PHONE -> "请在手机上确认连接"
+        WirelessStep.AUTH_PAIRING -> "正在认证（首次需输连接码）"
+        WirelessStep.AUTH_TRUSTED -> "正在认证（免码回连）"
+        WirelessStep.NEGOTIATING_WIFI -> "协商 WiFi 连接"
+        WirelessStep.SENDING_NETWORK -> "发送网络信息"
+        WirelessStep.WAITING_PHONE_JOIN -> "等待手机加入热点"
+        WirelessStep.WIFI_HANDSHAKE -> "WiFi 握手"
+        WirelessStep.DEVICE_SESSION -> "建立设备会话"
+        WirelessStep.WAITING_PROJECTION -> "等待投屏"
+        WirelessStep.NEGOTIATING_PROJECTION -> "协商投屏参数"
+    }
+
+    private fun formatWirelessNotice(notice: WirelessNotice): String = when (notice) {
+        WirelessNotice.HotspotUnsupported -> "错误：热点不支持（Android 版本太低）"
+        WirelessNotice.BluetoothUnsupported -> "错误：蓝牙不可用（车机蓝牙没开？）"
+        WirelessNotice.BluetoothOff -> "错误：蓝牙没开，请先打开车机蓝牙"
+        is WirelessNotice.BluetoothAddressMissing -> "错误：读不到车机蓝牙地址\n请去设置页手动填写蓝牙地址"
+        is WirelessNotice.PermissionsDenied -> "错误：缺少权限：${notice.missing.joinToString("、")}"
+        is WirelessNotice.IdentityMissing -> "错误：连接参数文件缺失"
+        is WirelessNotice.IdentityInvalid -> "错误：连接参数无效：${notice.reason}"
+        is WirelessNotice.TrustStoreCorrupt -> "错误：配对记录损坏：${notice.reason}"
+        is WirelessNotice.TrustStoreUnavailable -> "错误：配对记录不可用：${notice.reason}"
+        is WirelessNotice.StartFailed -> "错误：${notice.reason}"
+        is WirelessNotice.WiredOnly -> "只用数据线连接"
+        is WirelessNotice.WiredActive -> "有线连接正在进行，请先停止"
+        is WirelessNotice.Ended -> "连接结束：${notice.cause}"
+        else -> notice.toString()
     }
 
     private fun generateQrCode(content: String, size: Int): Bitmap? {
@@ -540,6 +742,7 @@ class MainActivity : AppCompatActivity() {
             Screen.HOME, Screen.WIRELESS -> 0
             Screen.PROJECTION -> 1
             Screen.SETTINGS -> 2
+            Screen.DIAGNOSTICS -> 3
         }
         // Return from projection/settings to home: re-attach decoder if still projecting
         if (screen == Screen.HOME) {
