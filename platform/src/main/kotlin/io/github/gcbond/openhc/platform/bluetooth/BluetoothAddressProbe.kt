@@ -191,7 +191,7 @@ object BluetoothAddressProbe {
     // 5c. root 通过 车机蓝牙组件 串口查地址：config.ini 定义发 DF 查地址，回 DB[addr:12]
     private fun fromBtSerialViaRoot(context: Context): Pair<String, String>? {
         if (!E01RootShell.isAvailable()) return null
-        val (rc, out) = E01RootShell.execute("echo -n DF > /dev/goc_serial 2>/dev/null; sleep 1; cat /dev/goc_serial 2>/dev/null")
+        val (rc, out) = E01RootShell.execute("echo -n DF > /dev/goc_serial 2>/dev/null; sleep 0.3; cat /dev/goc_serial 2>/dev/null")
         if (rc != 0) return null
         val addrMatch = Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}").find(out) ?: return null
         val normalized = BluetoothAddressValidation.normalize(addrMatch.value) ?: return null

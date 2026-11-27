@@ -113,6 +113,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wirelessStartBtn: Button
     private lateinit var wirelessStopBtn: Button
     private lateinit var settingsBtn: Button
+    private lateinit var settingsBtInfo: TextView
 
     private var currentScreen = Screen.HOME
     private var projectionWireless = false
@@ -326,13 +327,12 @@ class MainActivity : AppCompatActivity() {
                 this.text = "全屏显示: " + if (settings.fullScreen) "开" else "关"
             }
         }
-        val btAddress = DeviceInfo.systemBluetoothAddress()
         val manualAddress = settings.manualBluetoothAddress
-        val btInfo = TextView(this).apply {
+        settingsBtInfo = TextView(this).apply {
             text = when {
                 !manualAddress.isNullOrBlank() -> "车机蓝牙地址: $manualAddress（手动）"
-                btAddress != null -> "车机蓝牙地址: $btAddress（系统）"
-                else -> "车机蓝牙地址: 没读到。无线连接必须手填（车机蓝牙设置里能看到）"
+                cachedBtAddress != null -> "车机蓝牙地址: $cachedBtAddress（系统）"
+                else -> "车机蓝牙地址: 探测中…"
             }
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(0xCCFFFFFF.toInt())
@@ -359,10 +359,11 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "格式不对：要 AA:BB:CC:DD:EE:FF", Toast.LENGTH_LONG).show()
                     return@setOnClickListener
                 }
-                btInfo.text = when {
+                settingsBtInfo.text = when {
                     !settings.manualBluetoothAddress.isNullOrBlank() ->
                         "车机蓝牙地址: ${settings.manualBluetoothAddress}（手动）"
-                    else -> "车机蓝牙地址: ${btAddress ?: "没读到"}（系统）"
+                    cachedBtAddress != null -> "车机蓝牙地址: $cachedBtAddress（系统）"
+                    else -> "车机蓝牙地址: 没读到"
                 }
             }
         }
@@ -373,7 +374,7 @@ class MainActivity : AppCompatActivity() {
         settingsLayout.addView(settingsTitleView)
         settingsLayout.addView(settingsHint)
         settingsLayout.addView(fullscreenToggle)
-        settingsLayout.addView(btInfo)
+        settingsLayout.addView(settingsBtInfo)
         settingsLayout.addView(btInput)
         settingsLayout.addView(btSave)
         settingsLayout.addView(backBtn)
@@ -405,12 +406,17 @@ class MainActivity : AppCompatActivity() {
         val diagExportBtn = Button(this).apply {
             text = "导出日志到文件"
             setOnClickListener {
-                val result = io.github.gcbond.openhc.diagnostics.DiagnosticsExport.export(this@MainActivity)
-                val msg = when (result) {
-                    is io.github.gcbond.openhc.diagnostics.DiagnosticsExport.Result.Saved -> "已导出: ${result.location}"
-                    is io.github.gcbond.openhc.diagnostics.DiagnosticsExport.Result.Failed -> "导出失败: ${result.reason}"
+                Toast.makeText(this@MainActivity, "正在导出…", Toast.LENGTH_SHORT).show()
+                lifecycleScope.launch {
+                    val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        io.github.gcbond.openhc.diagnostics.DiagnosticsExport.export(this@MainActivity)
+                    }
+                    val msg = when (result) {
+                        is io.github.gcbond.openhc.diagnostics.DiagnosticsExport.Result.Saved -> "已导出: ${result.location}"
+                        is io.github.gcbond.openhc.diagnostics.DiagnosticsExport.Result.Failed -> "导出失败: ${result.reason}"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                 }
-                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
             }
         }
         val diagBackBtn = Button(this).apply {
@@ -430,8 +436,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var diagTextView: TextView
 
     private fun showDiagnostics() {
-        diagTextView.text = buildDiagnosticReport()
+        diagTextView.text = "正在生成诊断报告…"
         showScreen(Screen.DIAGNOSTICS)
+        // 后台生成报告（读日志文件 + flush 可能耗时）
+        lifecycleScope.launch {
+            val report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                buildDiagnosticReport()
+            }
+            diagTextView.text = report
+        }
     }
 
     private fun buildDiagnosticReport(): String {
@@ -452,8 +465,7 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("（见下方日志：root 命令执行结果）")
         sb.appendLine()
         sb.appendLine("═══ 蓝牙地址 ═══")
-        val btAddr = io.github.gcbond.openhc.connection.DeviceInfo.systemBluetoothAddress()
-        sb.appendLine("探测结果: ${btAddr ?: "未找到（需要手填）"}")
+        sb.appendLine("探测结果: ${cachedBtAddress ?: "未找到（需要手填）"}")
         sb.appendLine("手填地址: ${settings.manualBluetoothAddress ?: "无"}")
         sb.appendLine()
         sb.appendLine("═══ 有线连接状态 ═══")
@@ -490,8 +502,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun observeState() {
-        // 启动时显示蓝牙地址状态
-        updateBtAddressStatus()
+        // 启动时后台探测蓝牙地址（不能在主线程跑：root 命令每条 1.5s 超时，会卡死 UI）
+        lifecycleScope.launch {
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                io.github.gcbond.openhc.connection.DeviceInfo.systemBluetoothAddress()
+            }
+            updateBtAddressStatus(result)
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
@@ -564,13 +581,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateBtAddressStatus() {
-        val system = io.github.gcbond.openhc.connection.DeviceInfo.systemBluetoothAddress()
+    @Volatile private var cachedBtAddress: String? = null
+
+    private fun updateBtAddressStatus(probeResult: String? = null) {
+        if (probeResult != null) cachedBtAddress = probeResult
+        val system = cachedBtAddress
         val manual = settings.manualBluetoothAddress
         btAddressStatusText.text = when {
             system != null -> "蓝牙地址：$system（自动探测）✓"
             !manual.isNullOrBlank() -> "蓝牙地址：$manual（手填）"
-            else -> "蓝牙地址：未找到 ⚠ 请去设置页手填"
+            else -> "蓝牙地址：探测中…"
+        }
+        // 同步更新设置页的蓝牙地址显示
+        if (::settingsBtInfo.isInitialized) {
+            settingsBtInfo.text = when {
+                !manual.isNullOrBlank() -> "车机蓝牙地址: $manual（手动）"
+                system != null -> "车机蓝牙地址: $system（系统）"
+                else -> "车机蓝牙地址: 没读到。无线连接必须手填（车机蓝牙设置里能看到）"
+            }
         }
     }
 

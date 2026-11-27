@@ -66,9 +66,23 @@ android {
     }
 
     buildTypes {
+        debug {
+            // E01 适配：开启 R8 代码压缩，去掉未使用代码，减小 APK 和内存占用。
+            // MT6735 内存仅 26-33MB，12 个 DEX 文件太重——压缩后预计降到 3-4 个。
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
         release {
-            // 代码压缩等协议层稳定后再开；开之前要先补齐保留规则。
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = signingConfigs.findByName("release")
         }
     }
