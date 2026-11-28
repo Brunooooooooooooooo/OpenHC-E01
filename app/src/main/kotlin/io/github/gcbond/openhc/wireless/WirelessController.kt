@@ -943,7 +943,16 @@ class WirelessController(
         val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio)
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
-            openRfcomm = { name, uuid, events -> RfcommServer(adapter, name, uuid, events, "OpenHC-Rfcomm-$id") },
+            openRfcomm = { name, uuid, events ->
+                // E01 适配：优先用 车机蓝牙组件 SPP（标准 RFCOMM 在 E01 上返回 Error: -1）
+                val btServer = io.github.gcbond.openhc.platform.bluetooth.车机蓝牙拨号Server(app, events, "OpenHC-BtSpp-$id")
+                if (btServer.isAvailable()) {
+                    Log.i(TAG, "[$id] E01BtAPI 可用，用 车机蓝牙组件 SPP 替代标准 RFCOMM")
+                    btServer
+                } else {
+                    RfcommServer(adapter, name, uuid, events, "OpenHC-Rfcomm-$id")
+                }
+            },
             dialRfcomm = { address, uuid, channel, events ->
                 val byChannel = channel.takeUnless { DebugOverrides.forceRfcommSdp }
                 if (channel != null && byChannel == null) Log.i(TAG, "[$id] 调试开关：认证子通道改按 SDP 查")

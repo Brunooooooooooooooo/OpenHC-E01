@@ -46,11 +46,15 @@ object BluetoothAddressProbe {
     )
 
     /** 调用方按这个顺序试；[resolve] 把它们都跑一遍。 */
-    // 照搬 DiPlay-Geely-E01 的两条路——在星瑞 E01 上实测可用。
-    // 蓝牙必须已开时才能读到（调用方 WirelessController 已检查蓝牙开关）。
+    // 照搬 DiPlay-Geely-E01 的两条路（蓝牙已开时可用）+ root 兜底（E01 车机蓝牙组件 模式下标准 API 可能失败）
     private val STEPS = listOf(
         ::fromAdapter,
         ::fromSecureSettings,
+        ::fromBtConfigViaRoot,
+        ::fromBtConfigConfViaRoot,
+        ::fromDumpsysViaRoot,
+        ::fromPersistPropertyViaRoot,
+        ::fromHcitoolViaRoot,
     )
 
     /** 全自动找车机蓝牙地址；找不到返回 null。 */
