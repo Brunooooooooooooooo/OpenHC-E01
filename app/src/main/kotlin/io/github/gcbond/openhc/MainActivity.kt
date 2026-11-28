@@ -772,6 +772,10 @@ class MainActivity : AppCompatActivity() {
             Screen.SETTINGS -> 2
             Screen.DIAGNOSTICS -> 3
         }
+        // E01 适配：非投屏页面隐藏 SurfaceView，防止它无限重绘
+        // （MT6735 上 SurfaceView 在 mHaveFrame=false 时会死循环 updateWindow，
+        //   导致 GPU 占满 + GC 频繁 + 内存压力。必须在非投屏页把它藏住。）
+        projectionView.visibility = if (screen == Screen.PROJECTION) View.VISIBLE else View.GONE
         // Return from projection/settings to home: re-attach decoder if still projecting
         if (screen == Screen.HOME) {
             val state = controller.state.value

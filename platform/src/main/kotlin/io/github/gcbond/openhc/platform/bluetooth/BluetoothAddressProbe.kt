@@ -46,15 +46,11 @@ object BluetoothAddressProbe {
     )
 
     /** 调用方按这个顺序试；[resolve] 把它们都跑一遍。 */
+    // 照搬 DiPlay-Geely-E01 的两条路——在星瑞 E01 上实测可用。
+    // 蓝牙必须已开时才能读到（调用方 WirelessController 已检查蓝牙开关）。
     private val STEPS = listOf(
-        ::fromBluetoothServiceInternal,
-        ::fromSystemProperties,
-        ::fromSecureSettings,
         ::fromAdapter,
-        ::fromSysClassViaRoot,
-        ::fromBtConfigViaRoot,
-        ::fromBtSerialViaRoot,
-        ::fromHcitoolViaRoot,
+        ::fromSecureSettings,
     )
 
     /** 全自动找车机蓝牙地址；找不到返回 null。 */
@@ -203,9 +199,6 @@ object BluetoothAddressProbe {
         if (!E01RootShell.isAvailable()) return null
         val (rc, out) = E01RootShell.execute("hcitool dev 2>/dev/null")
         if (rc != 0) return null
-        // 输出格式：
-        //   Devices:
-        //       hci0    11:22:33:44:55:66
         val line = out.lines()
             .map { it.trim() }
             .firstOrNull { BluetoothAddressValidation.looksLikeAddress(it) }
@@ -213,6 +206,39 @@ object BluetoothAddressProbe {
         val raw = line.split(Regex("\\s+")).lastOrNull() ?: return null
         val normalized = BluetoothAddressValidation.normalize(raw) ?: return null
         return "root:hcitool" to normalized
+    }
+
+    // 7. root 读 /data/misc/bluedroid/bt_config.conf — 标准安卓 Bluedroid 的配置文件（E01 的 车机蓝牙组件 栈也可能写）
+    private fun fromBtConfigConfViaRoot(context: Context): Pair<String, String>? {
+        if (!E01RootShell.isAvailable()) return null
+        val (rc, out) = E01RootShell.execute("cat /data/misc/bluedroid/bt_config.conf 2>/dev/null")
+        if (rc != 0) return null
+        val addrMatch = Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}").find(out) ?: return null
+        val normalized = BluetoothAddressValidation.normalize(addrMatch.value) ?: return null
+        return "root:bt_config.conf" to normalized
+    }
+
+    // 8. root dumpsys bluetooth_manager —— SELinux 禁用的系统上必然可读
+    private fun fromDumpsysViaRoot(context: Context): Pair<String, String>? {
+        if (!E01RootShell.isAvailable()) return null
+        // 用 grep 只取地址行，避免完整 dumpsys 输出超出 ExtraUtilsService 220 字节响应缓冲
+        val (rc, out) = E01RootShell.execute(
+            "dumpsys bluetooth_manager 2>/dev/null | grep -i -m 2 address",
+            3_000L,
+        )
+        if (rc != 0) return null
+        val addrMatch = Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}").find(out) ?: return null
+        val normalized = BluetoothAddressValidation.normalize(addrMatch.value) ?: return null
+        return "root:dumpsys" to normalized
+    }
+
+    // 9. root 读 /data/property/persist.sys.bt_addr —— persist 属性的持久化文件
+    private fun fromPersistPropertyViaRoot(context: Context): Pair<String, String>? {
+        if (!E01RootShell.isAvailable()) return null
+        val (rc, out) = E01RootShell.execute("cat /data/property/persist.sys.bt_addr 2>/dev/null")
+        if (rc != 0) return null
+        val normalized = BluetoothAddressValidation.normalize(out.trim()) ?: return null
+        return "root:persist_file" to normalized
     }
 }
 
