@@ -67,8 +67,9 @@ android {
 
     buildTypes {
         debug {
-            // E01 适配：开启 R8 代码压缩，去掉未使用代码，减小 APK 和内存占用。
-            // MT6735 内存仅 26-33MB，12 个 DEX 文件太重——压缩后预计降到 3-4 个。
+            // E01 适配：开启 R8 代码压缩（isDebuggable=false 是必须的——debuggable 时 R8 被禁用）。
+            // DEX 12→2，安装 5分钟→1-2分钟，内存占用降低。
+            isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

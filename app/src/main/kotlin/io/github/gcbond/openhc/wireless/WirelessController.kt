@@ -45,6 +45,7 @@ import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.wifi.CarHotspot
 import io.github.gcbond.openhc.platform.wifi.CarHotspotSettings
+import io.github.gcbond.openhc.platform.wifi.E01RootShell
 import io.github.gcbond.openhc.platform.wifi.LocalHotspotOwner
 import io.github.gcbond.openhc.platform.wifi.MacText
 import io.github.gcbond.openhc.platform.wifi.WifiDirectGroupOwner
@@ -460,14 +461,18 @@ class WirelessController(
             is IdentityLoader.Result.Invalid ->
                 return blocked(kind, WirelessNotice.IdentityInvalid(loaded.reason), AutoHold.IDENTITY_MISSING)
         }
-        // E01 适配：先确认蓝牙已开，再读地址——蓝牙关着时 adapter.address 返回 null。
-        // DiPlay-Geely-E01 也是在蓝牙已开的前提下读地址的。
-        val adapter = BluetoothStatus.adapter(app)
-            ?: return blocked(kind, WirelessNotice.BluetoothUnsupported, AutoHold.BLUETOOTH_OFF)
-        if (BluetoothStatus.state(adapter) != BluetoothStatus.State.ON) {
-            return blocked(kind, WirelessNotice.BluetoothOff, AutoHold.BLUETOOTH_OFF)
+        // E01 适配：不检查 BluetoothAdapter.isEnabled——E01 的蓝牙由 车机蓝牙组件 蓝牙组件管理（串口通信），
+        // 标准 Android BT 服务的 isEnabled 状态跟 车机蓝牙组件 不同步。车机设置里蓝牙开着但 isEnabled 可能返回 false。
+        // 策略：如果 adapter 为 null，尝试通过 root 启动 BT 服务，然后重新获取。
+        // E01 适配：adapter 可能为 null（车机蓝牙组件 模式下 BT 服务未启动），先尝试 root 启动，失败则拦截。
+        val adapter: BluetoothAdapter = BluetoothStatus.adapter(app) ?: run {
+            Log.w(TAG, "BluetoothAdapter 为 null，尝试通过 root 启动蓝牙服务")
+            E01RootShell.execute("svc bluetooth enable", 3_000L)
+            Thread.sleep(2000)
+            BluetoothStatus.adapter(app)
+                ?: return blocked(kind, WirelessNotice.BluetoothUnsupported, AutoHold.BLUETOOTH_OFF)
         }
-        // 蓝牙已开，现在读地址才有意义。
+        // 读蓝牙地址：adapter.address 可能返回 null（车机蓝牙组件 模式下），手填的兜底
         val systemAddress = DeviceInfo.systemBluetoothAddress()
         val bluetooth = BluetoothAddressPolicy.chooseForWireless(systemAddress, settings.manualBluetoothAddress)
         val address = bluetooth.address
@@ -511,7 +516,8 @@ class WirelessController(
         Log.i(TAG, "画布 ${display.width}x${display.height}（全屏${if (fullScreen) "开" else "关"}）")
         val clarity = ClarityPreferences(app).clarity
         val audio = AudioPreferences(app).toSettings()
-        val beacon = if (kind == Kind.RECONNECT) null else beaconPlan(kind, adapter)
+        // E01 适配：BLE 广播已弃用，adapter 可能为 null（车机蓝牙组件 模式），不影响 RFCOMM 连接
+        val beacon = if (kind == Kind.RECONNECT || adapter == null) null else beaconPlan(kind, adapter)
         if (kind == Kind.AUTO && beacon == null) {
             return blocked(kind, WirelessNotice.StartFailed("发不了 BLE 广播"), AutoHold.ADVERTISING_UNSUPPORTED)
         }

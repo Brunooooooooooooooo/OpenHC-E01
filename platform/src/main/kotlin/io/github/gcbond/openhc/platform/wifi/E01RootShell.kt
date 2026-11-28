@@ -10,7 +10,7 @@ import android.os.Parcel
  * 服务名、描述符、事务码、事件码都一致，命令行长度上限 220 字节、超时 1.5 秒。
  * 在普通手机、AVD 或单元测试里拿不到这个服务时，返回失败，调用方走别的路。
  */
-internal object E01RootShell {
+object E01RootShell {
     private const val SERVICE_NAME = "ExtraUtilsService"
     private const val DESCRIPTOR = "com.neusoft.alfus.os.IExtraUtilsService"
     private const val TRANSACTION_GET_MESSAGE = 6
