@@ -459,6 +459,7 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine()
         sb.appendLine("═══ 应用信息 ═══")
         sb.appendLine("版本: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        sb.appendLine("构建: ${BuildConfig.BUILD_ID}")
         sb.appendLine("连接参数: ${if (IdentityLoader.load(this) is IdentityLoader.Result.Loaded) "已带" else "缺"}")
         sb.appendLine()
         sb.appendLine("═══ Root (ExtraUtilsService) ═══")
@@ -483,8 +484,8 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("二维码: ${if (w.qrCode != null) "已显示" else "无"}")
         sb.appendLine("通知: ${w.notice}")
         sb.appendLine()
-        sb.appendLine("═══ 最近日志（最后200行）═══")
-        sb.appendLine(readRecentLogs(200))
+        sb.appendLine("═══ 最近日志（过滤后最多500行）═══")
+        sb.appendLine(readRecentLogs(500))
         return sb.toString()
     }
 
@@ -495,7 +496,52 @@ class MainActivity : AppCompatActivity() {
             val dir = File(filesDir, io.github.gcbond.openhc.diagnostics.LogRecorder.DIR)
             val logFile = File(dir, io.github.gcbond.openhc.diagnostics.LogRecorder.CURRENT)
             if (!logFile.isFile) return "(日志文件不存在)"
-            logFile.readLines().takeLast(maxLines).joinToString("\n")
+            // E01 适配：过滤掉刷屏的系统日志，只保留有诊断价值的行
+            // SurfaceView updateWindow 每秒刷几十条，200 行全被它淹没了
+            val spamPatterns = setOf(
+                "SurfaceView: updateWindow",
+                "Surface: setBuffersDimensions",
+                "Surface: setBuffersGeometry",
+                "OpenGLRenderer: Flushing caches",
+                "OpenGLRenderer: initEGL",
+                "NotificationManager: notify",
+                "InputMethodManager",
+                "SettingsInterface: NoSetting",
+                "FeatureProxyBase",
+                "art:",
+                "dalvikvm:",
+                "libEGL",
+                "MALI:",
+                "TypedValue",
+                "Choreographer",
+                "ActivityThread: ACT-AM",
+                "ActivityThread: ACT-LOCAL",
+                "ViewRootImpl",
+                "InputEventReceiver",
+                "BundleImpl",
+            )
+            val allLines = logFile.readLines()
+            val filtered = allLines.filter { line ->
+                // 永远保留 OpenHC 自己的日志
+                if (line.contains("OpenHC-")) return@filter true
+                // 过滤刷屏日志
+                for (spam in spamPatterns) {
+                    if (line.contains(spam)) return@filter false
+                }
+                // 保留蓝牙、WiFi、热点、root 相关
+                if (line.contains("Bluetooth") || line.contains("bluetooth")) return@filter true
+                if (line.contains("wifi") || line.contains("Wifi") || line.contains("WIFI")) return@filter true
+                if (line.contains("hotspot") || line.contains("Hotspot")) return@filter true
+                if (line.contains("gocsdk") || line.contains("GOC")) return@filter true
+                if (line.contains("RFCOMM") || line.contains("rfcomm")) return@filter true
+                if (line.contains("SPP") || line.contains("spp")) return@filter true
+                if (line.contains("Takeover") || line.contains("takeover")) return@filter true
+                if (line.contains("Error") || line.contains("error") || line.contains("FAIL")) return@filter true
+                if (line.contains("Exception") || line.contains("exception")) return@filter true
+                // 其余系统日志过滤掉
+                false
+            }
+            filtered.takeLast(maxLines).joinToString("\n")
         } catch (e: Exception) {
             "(读日志失败: ${e.message})"
         }
