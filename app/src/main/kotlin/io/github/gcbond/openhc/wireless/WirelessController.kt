@@ -461,10 +461,15 @@ class WirelessController(
             is IdentityLoader.Result.Invalid ->
                 return blocked(kind, WirelessNotice.IdentityInvalid(loaded.reason), AutoHold.IDENTITY_MISSING)
         }
-        // E01 适配：不检查 BluetoothAdapter.isEnabled——E01 的蓝牙由 车机蓝牙组件 蓝牙组件管理（串口通信），
-        // 标准 Android BT 服务的 isEnabled 状态跟 车机蓝牙组件 不同步。车机设置里蓝牙开着但 isEnabled 可能返回 false。
-        // 策略：如果 adapter 为 null，尝试通过 root 启动 BT 服务，然后重新获取。
-        // E01 适配：adapter 可能为 null（车机蓝牙组件 模式下 BT 服务未启动），先尝试 root 启动，失败则拦截。
+        // E01 适配：临时接管蓝牙——停 车机蓝牙组件 蓝牙组件，让 Bluedroid 接管芯片，RFCOMM 才能用。
+        // HiCar 蓝牙只用于认证阶段（几秒），认证后数据走 WiFi，然后重启 车机蓝牙组件 恢复蓝牙电话/音乐。
+        currentBtTakeover = io.github.gcbond.openhc.platform.bluetooth.E01BluetoothTakeover(app)
+        if (currentBtTakeover!!.takeOver()) {
+            Log.i(TAG, "[$kind] 蓝牙适配成功，RFCOMM 可用")
+        } else {
+            Log.w(TAG, "[$kind] 蓝牙适配失败，继续尝试标准流程")
+        }
+        // 接管后 Bluedroid 直接管芯片，adapter 和 isEnabled 都应该正常了
         val adapter: BluetoothAdapter = BluetoothStatus.adapter(app) ?: run {
             Log.w(TAG, "BluetoothAdapter 为 null，尝试通过 root 启动蓝牙服务")
             E01RootShell.execute("svc bluetooth enable", 3_000L)
@@ -944,14 +949,9 @@ class WirelessController(
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
             openRfcomm = { name, uuid, events ->
-                // E01 适配：优先用 车机蓝牙组件 SPP（标准 RFCOMM 在 E01 上返回 Error: -1）
-                val btServer = io.github.gcbond.openhc.platform.bluetooth.车机蓝牙拨号Server(app, events, "OpenHC-BtSpp-$id")
-                if (btServer.isAvailable()) {
-                    Log.i(TAG, "[$id] E01BtAPI 可用，用 车机蓝牙组件 SPP 替代标准 RFCOMM")
-                    btServer
-                } else {
-                    RfcommServer(adapter, name, uuid, events, "OpenHC-Rfcomm-$id")
-                }
+                // E01 适配：蓝牙已通过 E01BluetoothTakeover 接管（车机蓝牙组件 停了，Bluedroid 接管），
+                // 标准 RFCOMM 现在可以正常工作了。
+                RfcommServer(adapter, name, uuid, events, "OpenHC-Rfcomm-$id")
             },
             dialRfcomm = { address, uuid, channel, events ->
                 val byChannel = channel.takeUnless { DebugOverrides.forceRfcommSdp }
@@ -1200,8 +1200,18 @@ class WirelessController(
         afterAttempt(current)
     }
 
+    @Volatile private var currentBtTakeover: io.github.gcbond.openhc.platform.bluetooth.E01BluetoothTakeover? = null
+
     /** 一次连接收尾之后：回到空闲（更新空闲说明、退出前台）。 */
     private fun afterAttempt(current: Attempt) {
+        // E01 适配：恢复 车机蓝牙组件 蓝牙组件——HiCar 蓝牙认证阶段已结束（数据改走 WiFi），
+        // 重启 车机蓝牙组件 让车机蓝牙电话/音乐恢复。
+        try {
+            currentBtTakeover?.release()
+            currentBtTakeover = null
+        } catch (e: Throwable) {
+            Log.w(TAG, "恢复 车机蓝牙组件 失败: ${e.message}")
+        }
         // 热点跟着连接走：连接结束就关、复查车机 WiFi（见 [syncHotspotStandby]）。不再自动回到等待。
         lastEndByUser = current.stopReason == StopReason.USER
         current.phoneAddress?.let { triggers.onSessionEnded(it, current.projected, stoppedByUser = lastEndByUser) }
