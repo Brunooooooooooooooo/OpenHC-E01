@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.util.Log
 import java.util.Random
 
 /**
@@ -185,17 +186,14 @@ internal class LegacyHotspotController(context: Context, private val wifi: WifiM
         // 改用 root 命令 svc wifi disable，DiPlay-Geely-E01 同平台验证过这个方式不影响蓝牙。
         val rootOff = E01RootShell.isAvailable() &&
             E01RootShell.execute("/system/bin/svc wifi disable", 3_000L).first == 0
-        if (!rootOff) {
-            // root 不可用或命令失败，退回 API 调用（车机蓝牙可能受影响，但至少热点能开）。
-            return try {
-                @Suppress("DEPRECATION")
-                wifi?.setWifiEnabled(false) ?: return false
-                waitForStationOff()
-            } catch (_: RuntimeException) {
-                false
-            }
+        if (rootOff) {
+            return waitForStationOff()
         }
-        return waitForStationOff()
+        // root 不可用或命令超时：不退回 setWifiEnabled(false)（CONSYS 芯片会挂蓝牙）。
+        // 直接返回 true 继续开热点——MT6735 单射频，开 AP 时系统会自动关 station。
+        // 如果系统不自动关，setWifiApEnabled 会返回 false，走 root 兜底。
+        Log.w("OpenHC-Hotspot", "svc wifi disable 不可用，直接尝试开热点")
+        return true
     }
 
     private fun waitForStationOff(): Boolean {

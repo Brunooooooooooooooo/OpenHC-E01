@@ -155,7 +155,8 @@ object BluetoothAddressProbe {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return null // 6.0 起返回占位
         val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
             ?: return null
-        val raw = try { adapter.address } catch (_: SecurityException) { return null }
+        // 车机蓝牙组件 栈可能导致 address 抛各种异常，不只 SecurityException
+        val raw = try { adapter.address } catch (_: Throwable) { return null }
         val normalized = BluetoothAddressValidation.normalize(raw) ?: return null
         return "adapter" to normalized
     }

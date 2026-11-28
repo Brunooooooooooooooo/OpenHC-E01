@@ -507,6 +507,7 @@ class MainActivity : AppCompatActivity() {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 io.github.gcbond.openhc.connection.DeviceInfo.systemBluetoothAddress()
             }
+            btProbeDone = true
             updateBtAddressStatus(result)
         }
         lifecycleScope.launch {
@@ -582,22 +583,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Volatile private var cachedBtAddress: String? = null
+    @Volatile private var btProbeDone = false
 
     private fun updateBtAddressStatus(probeResult: String? = null) {
-        if (probeResult != null) cachedBtAddress = probeResult
+        if (probeResult != null) {
+            cachedBtAddress = probeResult
+            btProbeDone = true
+        } else if (!btProbeDone) {
+            // 探测还没跑完，显示"探测中"
+        } else {
+            // 探测跑完了但没找到
+        }
         val system = cachedBtAddress
         val manual = settings.manualBluetoothAddress
         btAddressStatusText.text = when {
             system != null -> "蓝牙地址：$system（自动探测）✓"
             !manual.isNullOrBlank() -> "蓝牙地址：$manual（手填）"
+            btProbeDone -> "蓝牙地址：未找到 ⚠（请确保蓝牙已开）"
             else -> "蓝牙地址：探测中…"
         }
-        // 同步更新设置页的蓝牙地址显示
         if (::settingsBtInfo.isInitialized) {
             settingsBtInfo.text = when {
                 !manual.isNullOrBlank() -> "车机蓝牙地址: $manual（手动）"
                 system != null -> "车机蓝牙地址: $system（系统）"
-                else -> "车机蓝牙地址: 没读到。无线连接必须手填（车机蓝牙设置里能看到）"
+                btProbeDone -> "车机蓝牙地址: 未找到。请确保蓝牙已开后点无线开始"
+                else -> "车机蓝牙地址: 探测中…"
             }
         }
     }
