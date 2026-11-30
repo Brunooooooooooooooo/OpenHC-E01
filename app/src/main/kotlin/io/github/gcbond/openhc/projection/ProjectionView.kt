@@ -156,7 +156,11 @@ class ProjectionView @JvmOverloads constructor(
 
     // 触摸原样转给手机，本地没有点击动作，无障碍的 performClick 没有意义。
     @SuppressLint("ClickableViewAccessibility")
+    /** 投屏画面上碰到一下（任何触摸事件）：界面拿来把淡下去的「仪表」按钮亮回来。界面线程。 */
+    var onTouchActivity: (() -> Unit)? = null
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        onTouchActivity?.invoke()
         if (flyDetector != null) onTouchWithFly(event) else deliver(touchMapper.onMotionEvent(event))
         return true
     }

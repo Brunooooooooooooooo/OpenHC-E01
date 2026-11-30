@@ -36,6 +36,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import io.github.gcbond.openhc.connection.DisplayPlan
+import io.github.gcbond.openhc.platform.instrument.DayNightSignal
+import io.github.gcbond.openhc.ui.Touch
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.audio.MicPermission
 import io.github.gcbond.openhc.connection.ConnectionUiState
@@ -133,6 +136,13 @@ class MainActivity : AppCompatActivity() {
     private var daemonRunningSince = 0L
     private var daemonReadyAt = 0L
     private var daemonBlocked = false
+
+    /** 横幅上次画上去的样子（文字、显不显示、字色、底色）：500 毫秒一轮的轮询只在变了的时候才重画。 */
+    private var bannerText: String? = null
+    private var bannerShown: Boolean? = null
+    private var bannerTextColor = 0
+    private var bannerBgColor = 0
+    private var bannerClickBtOff: Boolean? = null
     private val daemonPoll = object : Runnable {
         override fun run() {
             refreshDaemonBanner()
@@ -355,15 +365,18 @@ class MainActivity : AppCompatActivity() {
             // 三指左滑 / 右滑推到仪表、收回（设置里开着才有）；三指手势过不到应用时还有下面的「仪表」按钮。
             enableFlyGestures(settings.clusterFly)
             onFlyGesture = { decision -> fly.onGesture(decision) }
+            // 投屏画面上碰一下，左上角淡下去的「仪表」按钮就亮回来。
+            onTouchActivity = { if (::flyButton.isInitialized && flyButton.visibility == View.VISIBLE) showFlyButtonBriefly() }
         }
         // 投屏页左上角的「仪表」按钮：三指手势靠不住时的保底入口，设置里开着「仪表飞屏」才显示。
+        // 叠在画面上，所以几秒不碰就淡下去（见 showFlyButtonBriefly），碰一下画面又亮起来。
         flyButton = Button(this).apply {
             text = "▶ 仪表"
-            textSize = 14f
-            alpha = 0.75f
+            textSize = 16f
             setOnClickListener { fly.toggle() }
             visibility = View.GONE
         }
+        Touch.minSize(flyButton, heightDp = 48, widthDp = 110)
         projectionWaitingText = TextView(this).apply {
             text = getString(R.string.projection_waiting_frame)
             setTextColor(Color.WHITE)
@@ -433,6 +446,36 @@ class MainActivity : AppCompatActivity() {
                 updateFlyButton()
             }
         }
+        // 「界面大小」：上游 OpenHC 0.2.2 就有的设置（声明给手机的 DPI 按百分比缩小），E01 版重写设置页时把入口丢了，
+        // 一直是 100%。现在加回来——这就是 DiPlay 那个「CarPlay 界面缩放 75/85/100」的对应物，只影响投屏画面。
+        val uiScaleToggle = Button(this).apply {
+            text = uiScaleLabel()
+            setOnClickListener {
+                val choices = DisplayPlan.UI_SCALE_CHOICES
+                val next = choices[(choices.indexOf(settings.uiScalePercent) + 1) % choices.size]
+                settings.uiScalePercent = next
+                text = uiScaleLabel()
+                Toast.makeText(this@MainActivity, getString(R.string.settings_ui_scale_hint), Toast.LENGTH_LONG).show()
+            }
+        }
+        // 「画面流畅度」同样是上游有、E01 版丢了入口的；默认「自动」不动它就是原样。
+        val fpsToggle = Button(this).apply {
+            text = fpsLabel()
+            setOnClickListener {
+                val current = settings.fps
+                val next = when (current) {
+                    0 -> DisplayPlan.FPS_CHOICES.first()
+                    in DisplayPlan.FPS_CHOICES -> {
+                        val i = DisplayPlan.FPS_CHOICES.indexOf(current)
+                        if (i + 1 < DisplayPlan.FPS_CHOICES.size) DisplayPlan.FPS_CHOICES[i + 1] else 0
+                    }
+                    else -> 0
+                }
+                settings.fps = next
+                text = fpsLabel()
+                Toast.makeText(this@MainActivity, getString(R.string.settings_fps_hint), Toast.LENGTH_SHORT).show()
+            }
+        }
         val manualAddress = settings.manualBluetoothAddress
         settingsBtInfo = TextView(this).apply {
             text = when {
@@ -476,12 +519,16 @@ class MainActivity : AppCompatActivity() {
         if (wide) {
             fullscreenToggle.textSize = 18f
             clusterFlyToggle.textSize = 18f
+            uiScaleToggle.textSize = 18f
+            fpsToggle.textSize = 18f
             settingsBtInfo.textSize = 17f
             btInput.textSize = 16f
             btSave.textSize = 18f
         }
         settingsLayout.addView(settingsBar)
         settingsLayout.addView(settingsHint)
+        settingsLayout.addView(uiScaleToggle)
+        settingsLayout.addView(fpsToggle)
         settingsLayout.addView(fullscreenToggle)
         settingsLayout.addView(clusterFlyToggle)
         settingsLayout.addView(settingsBtInfo)
@@ -589,10 +636,39 @@ class MainActivity : AppCompatActivity() {
         diagScroll.addView(diagTextView)
         diagRoot.addView(diagScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         flipper.addView(diagRoot, 3)
+
+        // 四个页面都建好了：给所有按钮加按压反馈和最小点击尺寸（见 Touch）。
+        Touch.decorate(flipper)
+    }
+
+    /** 投屏页左上角「仪表」按钮多大：够手指点（最小 48dp 高、110dp 宽），叠在画面上，几秒不动就淡下去。 */
+    private fun showFlyButtonBriefly() {
+        if (!::flyButton.isInitialized) return
+        window.decorView.removeCallbacks(flyButtonFade)
+        flyButton.animate().cancel()
+        flyButton.alpha = 1f
+        window.decorView.postDelayed(flyButtonFade, FLY_BUTTON_FADE_MILLIS)
+    }
+
+    private val flyButtonFade = Runnable {
+        if (::flyButton.isInitialized) flyButton.animate().alpha(FLY_BUTTON_FADED_ALPHA).setDuration(600L).start()
     }
 
     /** 宽屏车机（E01 是 1920×720、160dpi）：横向空间大、高度只有 720dp，适合左右排版。 */
     private fun isWideScreen(): Boolean = resources.configuration.screenWidthDp >= 900
+
+    private fun uiScaleLabel(): String {
+        val percent = settings.uiScalePercent
+        val name = if (percent == DisplayPlan.DEFAULT_UI_SCALE) getString(R.string.settings_ui_scale_default) else "$percent%"
+        return "${getString(R.string.settings_ui_scale)}: $name"
+    }
+
+    private fun fpsLabel(): String {
+        val fps = settings.fps
+        val refresh = window?.windowManager?.defaultDisplay?.refreshRate?.toInt()?.takeIf { it > 0 }
+        val name = if (fps == 0) getString(R.string.settings_fps_auto, refresh ?: 60) else getString(R.string.settings_fps_fixed, fps)
+        return "${getString(R.string.settings_fps)}: $name"
+    }
 
     /**
      * 宽屏首页，排法照 DiPlay-Geely-E01：顶栏放标题和「设置」「诊断」，下面左栏「有线连接」、右栏「无线连接」，
@@ -769,18 +845,40 @@ class MainActivity : AppCompatActivity() {
             status != null -> "蓝牙蓝牙组件替换失败：$status\n无线连接用不了；有线不受影响。点「重启」可以再试。"
             else -> null
         }
+        // 下面只在上一次的样子变了的时候才碰控件：这个轮询每 500 毫秒一次，每次都 setText / setBackground 会让
+        // MT6735 白白重排重画（2026-11-30 盘界面时发现的）。
+        val btOff = running && E01BluetoothPower.on() == false
+        val ok = status != null && status.startsWith("READY")
+        val textColor = if (running) 0xFFFFD54F.toInt() else if (ok) 0xCCFFFFFF.toInt() else 0xFFFF8A80.toInt()
+        val bgColor = if (running) 0x33FFD54F.toInt() else if (ok) 0x22FFFFFF.toInt() else 0x33FF5252.toInt()
         if (text == null) {
-            daemonBannerText.visibility = View.GONE
+            if (bannerShown != false) {
+                daemonBannerText.visibility = View.GONE
+                bannerShown = false
+            }
         } else {
-            daemonBannerText.visibility = View.VISIBLE
-            daemonBannerText.text = text
-            val btOff = running && E01BluetoothPower.on() == false
+            if (bannerShown != true) {
+                daemonBannerText.visibility = View.VISIBLE
+                bannerShown = true
+            }
+            if (bannerText != text) {
+                daemonBannerText.text = text
+                bannerText = text
+            }
             // 车机蓝牙关着时点横幅打开车机自己的设置（安卓自带的设置在这台车上打不开蓝牙）。
-            daemonBannerText.setOnClickListener(null)
-            if (btOff) daemonBannerText.setOnClickListener { openCarSettings() }
-            val ok = status != null && status.startsWith("READY")
-            daemonBannerText.setTextColor(if (running) 0xFFFFD54F.toInt() else if (ok) 0xCCFFFFFF.toInt() else 0xFFFF8A80.toInt())
-            daemonBannerText.setBackgroundColor(if (running) 0x33FFD54F.toInt() else if (ok) 0x22FFFFFF.toInt() else 0x33FF5252.toInt())
+            if (bannerClickBtOff != btOff) {
+                daemonBannerText.setOnClickListener(null)
+                if (btOff) daemonBannerText.setOnClickListener { openCarSettings() }
+                bannerClickBtOff = btOff
+            }
+            if (bannerTextColor != textColor) {
+                daemonBannerText.setTextColor(textColor)
+                bannerTextColor = textColor
+            }
+            if (bannerBgColor != bgColor) {
+                daemonBannerText.setBackgroundColor(bgColor)
+                bannerBgColor = bgColor
+            }
         }
         if (block != daemonBlocked) {
             daemonBlocked = block
@@ -843,10 +941,12 @@ class MainActivity : AppCompatActivity() {
                 // E01：车机的「USB过电保护」连弹三次后把口屏蔽数据，原车只有重启才能恢复；这里直接给 MCU 发「放开」。
                 if (e01Features()) setNeutralButton("恢复 USB 口") { _, _ -> restoreUsbPorts(text) }
                 // 插 U 盘、插手机就弹「要用 XX 打开吗」：把会抢 USB 设备的应用的入口停掉 / 恢复。
-                if (e01Features()) setNegativeButton("U 盘弹窗") { _, _ -> toggleUsbPrompts(text) }
+                // 改的是车机的系统设置（root `pm disable`），所以点一下先问一句，别误触。
+                if (e01Features()) setNegativeButton("U 盘弹窗") { _, _ -> confirmUsbPrompts(text) }
             }
             .setPositiveButton(getString(R.string.action_back), null)
             .show()
+        usbDialog?.window?.decorView?.let { Touch.decorate(it) }
         lifecycleScope.launch {
             val report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { usbReport() }
             if (usbDialog?.isShowing == true) text.text = report
@@ -878,6 +978,22 @@ class MainActivity : AppCompatActivity() {
             if (usbDialog?.isShowing == true) text.append(sb)
             else android.widget.Toast.makeText(this@MainActivity, "恢复 USB 口：${results.joinToString { "${it.port.name} ${if (it.success) "已放开" else "没放开"}" }}", android.widget.Toast.LENGTH_LONG).show()
         }
+    }
+
+    /**
+     * 「U 盘弹窗」点下去先问一句：这一下会用 root 改车机的系统设置（停掉或恢复几个应用的 USB 入口），误触了不好往回找。
+     */
+    private fun confirmUsbPrompts(text: TextView) {
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("U 盘弹窗")
+            .setMessage(
+                "会查出车机上会抢 USB 设备的应用，把它们的「插上就问」入口停掉（已经停了的再恢复）。\n" +
+                    "这是用 root 改车机的系统设置，应用本身照常能用；随时回到这里再点一次就能改回来。\n\n继续吗？",
+            )
+            .setPositiveButton("继续") { _, _ -> toggleUsbPrompts(text) }
+            .setNegativeButton("取消", null)
+            .show()
+        Touch.decorate(dialog.window!!.decorView)
     }
 
     /**
@@ -916,6 +1032,18 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("型号: ${Build.MANUFACTURER} / ${Build.MODEL}")
         sb.appendLine("固件: ${Build.DISPLAY}")
         sb.appendLine("内核: ${System.getProperty("os.version")}")
+        // 车机日 / 夜（位置灯）：查一次当前值 + 订阅状态。这台车上系统 uiMode 不跟大灯，只有这条 RPC。
+        run {
+            val name = when (val s = DayNightSignal.query() ?: dayNightLast) {
+                DayNightSignal.State.DAY -> "白天（位置灯灭）"
+                DayNightSignal.State.NIGHT -> "夜间（位置灯亮）"
+                DayNightSignal.State.UNKNOWN -> "不知道（位置灯状态不是 0 / 1）"
+                null -> "查不到"
+            }
+            sb.appendLine(
+                "车机日夜: $name；RpcManager ${if (DayNightSignal.available()) "在" else "没有"}，推送${if (dayNightUnregister != null) "已订阅" else "没订阅"}（本车是否通，见日志「日夜：」行）",
+            )
+        }
         sb.appendLine()
         sb.appendLine("═══ 应用信息 ═══")
         sb.appendLine("E01Link：吉利 ICON 2020（Geely ICON）E01 车机 HiCar 接收端。亿咖通 ECARX、GKUI 19、FS11、MT6735、Android 5.1 / API 22。基于开源项目 OpenHC 改造")
@@ -1296,6 +1424,9 @@ class MainActivity : AppCompatActivity() {
     private val statusHistory = mutableListOf<String>()
     private var lastWirelessPhase: WirelessPhase? = null
 
+    /** 二维码图上现在画的是哪一份（内容 + 尺寸）；null 表示没画。 */
+    private var qrShownKey: String? = null
+
     private fun updateWirelessState(state: WirelessUiState) {
         wirelessStatusText.text = wirelessPhaseText(state)
         wirelessPinText.apply {
@@ -1308,12 +1439,20 @@ class MainActivity : AppCompatActivity() {
         }
         wirelessQrImage.apply {
             if (state.qrCode != null && state.phase == WirelessPhase.WAITING_FOR_SCAN) {
-                val bmp = generateQrCode(state.qrCode, dp(if (isWideScreen()) 200 else 240))
-                if (bmp != null) {
-                    setImageBitmap(bmp)
-                    visibility = View.VISIBLE
+                val size = dp(if (isWideScreen()) 200 else 240)
+                // 等扫码期间状态每变一次都会走到这里：内容没变就不重新生成位图（zxing 编码 + 分配，MT6735 上白耗）。
+                val key = "${state.qrCode}@$size"
+                if (key != qrShownKey) {
+                    val bmp = generateQrCode(state.qrCode, size)
+                    qrShownKey = key
+                    if (bmp != null) {
+                        setImageBitmap(bmp)
+                        visibility = View.VISIBLE
+                    }
                 }
-            } else {
+            } else if (qrShownKey != null) {
+                qrShownKey = null
+                setImageBitmap(null)
                 visibility = View.GONE
             }
         }
@@ -1373,12 +1512,16 @@ class MainActivity : AppCompatActivity() {
      */
     private fun flyPrecheck(): String = fly.describe()
 
-    /** 投屏页左上角「仪表」按钮：设置开着、正在投屏页才显示；飞着的时候写「收回」。 */
+    /** 投屏页左上角「仪表」按钮：设置开着、正在投屏页才显示；飞着的时候写「收回」。只在变了的时候改。 */
     private fun updateFlyButton() {
         if (!::flyButton.isInitialized) return
         val show = settings.clusterFly && currentScreen == Screen.PROJECTION
-        flyButton.visibility = if (show) View.VISIBLE else View.GONE
-        if (show) flyButton.text = if (fly.busy) "◀ 收回" else "▶ 仪表"
+        val text = if (fly.busy) "◀ 收回" else "▶ 仪表"
+        if (flyButton.visibility != (if (show) View.VISIBLE else View.GONE)) {
+            flyButton.visibility = if (show) View.VISIBLE else View.GONE
+            if (show) showFlyButtonBriefly()
+        }
+        if (show && flyButton.text != text) flyButton.text = text
     }
 
     /**
@@ -1566,11 +1709,41 @@ class MainActivity : AppCompatActivity() {
         applyAwake()
         // E01：熄屏时换回原车蓝牙进程了，车主又打开本应用，才重新换上替换版。
         io.github.gcbond.openhc.startup.CarPowerWatch.resume(application as OpenHcApp)
+        watchDayNight()
     }
 
     override fun onStop() {
         window.decorView.removeCallbacks(daemonPoll)
+        dayNightUnregister?.invoke()
+        dayNightUnregister = null
         super.onStop()
+    }
+
+    /** 取消订阅车机日夜推送的函数；null 表示没订阅（界面在后台，或者这台车没有这个信号）。 */
+    private var dayNightUnregister: (() -> Unit)? = null
+
+    /** 最近一次知道的车机日 / 夜（见 [io.github.gcbond.openhc.platform.instrument.DayNightSignal]）。 */
+    @Volatile
+    private var dayNightLast: DayNightSignal.State? = null
+
+    /**
+     * 界面在前台时订阅车机的日 / 夜（位置灯）推送，变化记一行日志。这一版只用来在实车上确认这条信号
+     * 在本车通不通（诊断页里也查一次当前值）；确认了，界面跟着大灯换配色是下一步的事。
+     */
+    private fun watchDayNight() {
+        if (dayNightUnregister != null) return
+        lifecycleScope.launch {
+            val stop = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                DayNightSignal.register { state ->
+                    if (state != dayNightLast) {
+                        dayNightLast = state
+                        Log.i("OpenHC-Main", "日夜：车机位置灯${if (state == DayNightSignal.State.NIGHT) "开 → 夜间" else "关 → 白天"}")
+                    }
+                }
+            }
+            dayNightUnregister = stop
+            if (stop == null && DayNightSignal.available()) Log.i("OpenHC-Main", "日夜：注册车机推送没成")
+        }
     }
 
     override fun onDestroy() {
@@ -1667,5 +1840,9 @@ class MainActivity : AppCompatActivity() {
 
         /** 车主操作过界面之后常亮多久（见 [applyAwake]）。 */
         const val AWAKE_AFTER_TOUCH_MILLIS = 2 * 60_000L
+
+        /** 投屏页「仪表」按钮亮着多久淡下去（车主有几秒看清楚它在哪）。 */
+        const val FLY_BUTTON_FADE_MILLIS = 5_000L
+        const val FLY_BUTTON_FADED_ALPHA = 0.25f
     }
 }
