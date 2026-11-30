@@ -10,6 +10,16 @@
 - 🔧 无线 HiCar：开发中，车机拨通手机后握手尚未成功，待实车日志定位
 - 🔧 仪表飞屏：已有方案，未移植（`docs/CLUSTER-FLY-PORT-PLAN.md`）
 
+## 实车截图
+
+有线 HiCar，吉利 ICON 2020 E01 车机。
+
+| | |
+|---|---|
+| ![桌面](screenshots/04-home-screen.png) | ![应用列表](screenshots/05-app-list.png) |
+| ![日历](screenshots/01-calendar.png) | ![音乐首页](screenshots/02-music-home.png) |
+| ![设置](screenshots/03-settings.png) | |
+
 ## 主要适配
 
 - minSdk 降到 22（Android 5.1），改用传统 Views，补了一批 API 22 兼容
