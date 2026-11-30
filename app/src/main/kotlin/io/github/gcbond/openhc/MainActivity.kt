@@ -298,7 +298,7 @@ class MainActivity : AppCompatActivity() {
             if (wide) textSize = 18f
             setOnClickListener { showDiagnostics() }
         }
-        // E01：一打开就要把原车蓝牙进程换成替换版（10～40 秒，期间车机蓝牙断几秒）。顶上一条横幅说清楚在干什么，
+        // E01：一打开就要准备无线连接（10～40 秒，期间车机蓝牙断几秒）。顶上一条横幅说清楚在干什么，
         // 换好之前「开始」先不让点——2026-11-29 实车车友以为软件卡死了。
         daemonBannerText = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 16f else 13f)
@@ -779,7 +779,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * E01：顶上横幅说蓝牙蓝牙组件换到哪一步了；换好之前「开始」不让点。
+     * E01：顶上横幅说车机蓝牙组件换到哪一步了；换好之前「开始」不让点。
      * 状态文件 5 秒才变一次，这里每 0.5 秒看一眼（只读文件、不发 root 命令）。
      */
     /**
@@ -835,14 +835,14 @@ class MainActivity : AppCompatActivity() {
             known == false -> null
             known == null -> "正在检查车机…"
             running && E01BluetoothPower.on() == false ->
-                "在等车机蓝牙：车机侧蓝牙组件要车机蓝牙开着才能就绪（已经 ${waited} 秒）。\n" +
+                "在等车机蓝牙：无线连接要车机蓝牙开着才能就绪（已经 ${waited} 秒）。\n" +
                     "请在车机的设置里打开蓝牙，开了会自动继续。"
-            running -> "正在替换蓝牙蓝牙组件（车机原装蓝牙组件 → 替换版），已经 ${waited} 秒，通常 10～40 秒。\n" +
+            running -> "正在替换车机蓝牙组件（车机原装蓝牙组件 → 替换版），已经 ${waited} 秒，通常 10～40 秒。\n" +
                 "这期间车机蓝牙会断几秒再连回，请先别点「开始」。"
-            justReady -> "蓝牙蓝牙组件已换成替换版，可以连了。"
+            justReady -> "车机蓝牙已就绪，可以连了。"
             status != null && status.startsWith("READY") -> null
-            status != null && status.startsWith("RESTORED") -> "蓝牙蓝牙组件是原车版的，无线连接用不了（点「重启」可以再换一次）。"
-            status != null -> "蓝牙蓝牙组件替换失败：$status\n无线连接用不了；有线不受影响。点「重启」可以再试。"
+            status != null && status.startsWith("RESTORED") -> "车机蓝牙组件还没准备好，无线连接用不了（点「重启」可以再试一次）。"
+            status != null -> "车机蓝牙组件准备失败：$status\n无线连接用不了；有线不受影响。点「重启」可以再试。"
             else -> null
         }
         // 下面只在上一次的样子变了的时候才碰控件：这个轮询每 500 毫秒一次，每次都 setText / setBackground 会让
@@ -1059,7 +1059,7 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("手填地址: ${settings.manualBluetoothAddress ?: "无"}")
         sb.appendLine("原车蓝牙应用报的车机地址: ${io.github.gcbond.openhc.platform.bluetooth.E01BtPhones.localAddress ?: "没问到"}")
         sb.appendLine()
-        sb.appendLine("═══ E01 蓝牙蓝牙组件（DiPlay 路线：进程替换）═══")
+        sb.appendLine("═══ E01 车机蓝牙组件═══")
         sb.appendLine(io.github.gcbond.openhc.platform.bluetooth.E01BtBridge.report(this))
         sb.appendLine("═══ E01 连着车机蓝牙的手机 ═══")
         sb.appendLine(io.github.gcbond.openhc.platform.bluetooth.E01BtPhones.report(this))
@@ -1572,7 +1572,7 @@ class MainActivity : AppCompatActivity() {
             "点「开始」后用车机蓝牙扫码连接。"
         }
         WirelessPhase.PREPARING -> if (e01Features()) {
-            "车机正在拨手机：先等蓝牙蓝牙组件就绪、手机连回车机蓝牙（最多 45 秒）…"
+            "车机正在拨手机：先等车机蓝牙组件就绪、手机连回车机蓝牙（最多 45 秒）…"
         } else {
             "正在准备：探测蓝牙地址、开启热点、开蓝牙监听…"
         }
@@ -1707,7 +1707,7 @@ class MainActivity : AppCompatActivity() {
         window.decorView.removeCallbacks(daemonPoll)
         window.decorView.post(daemonPoll)
         applyAwake()
-        // E01：熄屏时换回原车蓝牙进程了，车主又打开本应用，才重新换上替换版。
+        // E01：熄屏时把车机蓝牙恢复了原状，车主又打开本应用才重新准备无线连接。
         io.github.gcbond.openhc.startup.CarPowerWatch.resume(application as OpenHcApp)
         watchDayNight()
     }

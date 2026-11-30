@@ -100,7 +100,7 @@ internal object DiagnosticsExport {
         // E01：车机侧蓝牙组件（标签 车机蓝牙组件）还在系统日志缓冲里的最后几行。连接期间抄过的已经在运行日志里，这里兜个底；
         // 没有 root 通道（别的车机）就没有这一段。
         E01BtDaemonLog.tail()?.takeIf { it.isNotEmpty() }?.let { lines ->
-            writer.write(DiagnosticsReport.section("蓝牙蓝牙组件的系统日志（缓冲里剩下的最后 ${lines.size} 行，新的在后）"))
+            writer.write(DiagnosticsReport.section("车机蓝牙的系统日志（缓冲里剩下的最后 ${lines.size} 行，新的在后）"))
             for (line in lines) {
                 writer.write(DiagnosticsReport.redact(line))
                 writer.write("\n")

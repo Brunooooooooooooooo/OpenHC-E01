@@ -111,14 +111,14 @@ class WifiRestorePolicyTest {
     fun daemonDialledBluetoothGetsLongerHandshakeAndResendsUntilDeadline() {
         val 车机蓝牙组件 = WirelessNetworkPlan.timeouts(daemonDial = true)
         val defaults = WirelessTimeouts()
-        assertEquals(WirelessNetworkPlan.E01BT_BLUETOOTH_HANDSHAKE_MILLIS, goc.bluetoothHandshakeMillis)
-        assertTrue(goc.bluetoothHandshakeMillis > defaults.bluetoothHandshakeMillis)
+        assertEquals(WirelessNetworkPlan.E01BT_BLUETOOTH_HANDSHAKE_MILLIS, daemon.bluetoothHandshakeMillis)
+        assertTrue(daemon.bluetoothHandshakeMillis > defaults.bluetoothHandshakeMillis)
         // 最后一遍重发落在时限前 2.5 秒内，之后再没有重发：重发次数 × 间隔 + 间隔 ≤ 时限，且 (次数+1) × 间隔 会超过时限。
         val interval = NearbySession.OPENING_RESEND_MILLIS
-        assertTrue((goc.bluetoothOpeningMaxResends + 1) * interval <= goc.bluetoothHandshakeMillis)
-        assertTrue((goc.bluetoothOpeningMaxResends + 2) * interval > goc.bluetoothHandshakeMillis)
+        assertTrue((daemon.bluetoothOpeningMaxResends + 1) * interval <= daemon.bluetoothHandshakeMillis)
+        assertTrue((daemon.bluetoothOpeningMaxResends + 2) * interval > daemon.bluetoothHandshakeMillis)
         // 热点时限和别的照旧。
-        assertEquals(WirelessNetworkPlan.HOTSPOT_NETWORK_START_MILLIS, goc.networkStartMillis)
-        assertEquals(defaults.phoneJoinMillis, goc.phoneJoinMillis)
+        assertEquals(WirelessNetworkPlan.HOTSPOT_NETWORK_START_MILLIS, daemon.networkStartMillis)
+        assertEquals(defaults.phoneJoinMillis, daemon.phoneJoinMillis)
     }
 }
