@@ -47,52 +47,37 @@ object PcmTrack {
             val why = byNumber.exceptionOrNull()
             rejection = "声道 $choice 号被系统拒绝（${why?.javaClass?.simpleName}：${why?.message}），改按用途建"
         }
-        val attrs = usage.trackAttributes()
-        // AudioTrack.Builder 是安卓 6.0（API 23）起的接口；更老的系统走老构造函数。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            val stream = when (usage) {
-                AudioUsage.CALL -> android.media.AudioManager.STREAM_VOICE_CALL
-                AudioUsage.RINGTONE -> android.media.AudioManager.STREAM_RING
-                else -> android.media.AudioManager.STREAM_MUSIC
-            }
-            val track = try {
-                @Suppress("DEPRECATION")
-                AudioTrack(stream, sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT, bufferBytes, AudioTrack.MODE_STREAM)
-            } catch (e: Exception) {
-                throw IllegalStateException("音轨建不起来（老构造）：${e.message}", e)
-            }
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
-                track.release()
-                throw IllegalStateException("音轨没有初始化成功（老构造）")
-            }
-            val route = listOfNotNull(rejection, "老构造（安卓 6.0 以下，流 $stream）").joinToString("；")
-            return Built(track, route, lowLatencyRequested = false, streamRejected = rejection != null)
+        // E01 是安卓 5.1：AudioTrack.Builder（6.0 起）、性能模式（8.0 起）都没有，一律走老构造函数。
+        // 通话那一路在 E01 上走媒体流：见 [callOnMediaStream]。
+        val stream = when (usage) {
+            AudioUsage.CALL -> if (callOnMediaStream()) android.media.AudioManager.STREAM_MUSIC else android.media.AudioManager.STREAM_VOICE_CALL
+            AudioUsage.RINGTONE -> android.media.AudioManager.STREAM_RING
+            else -> android.media.AudioManager.STREAM_MUSIC
         }
-        val builder = AudioTrack.Builder()
-            .setAudioAttributes(attrs.attributes)
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(channelMask)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .build(),
-            )
-            .setBufferSizeInBytes(bufferBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-        var lowLatencyRequested = false
-        // 安卓 8.0 以下没有性能模式，照常建（走系统默认的输出路径）。
-        if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            lowLatencyRequested = true
+        val track = try {
+            @Suppress("DEPRECATION")
+            AudioTrack(stream, sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT, bufferBytes, AudioTrack.MODE_STREAM)
+        } catch (e: Exception) {
+            throw IllegalStateException("音轨建不起来（老构造）：${e.message}", e)
         }
-        val track = builder.build()
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             track.release()
-            throw IllegalStateException("AudioTrack 没有初始化成功")
+            throw IllegalStateException("音轨没有初始化成功（老构造）")
         }
-        val route = listOfNotNull(rejection, attrs.note.ifEmpty { null }).joinToString("；")
-        return Built(track, route, lowLatencyRequested, streamRejected = rejection != null)
+        val route = listOfNotNull(rejection, "老构造（安卓 5.1，流 $stream${if (usage == AudioUsage.CALL && stream == android.media.AudioManager.STREAM_MUSIC) "，通话走媒体流" else ""}）")
+            .joinToString("；")
+        return Built(track, route, lowLatencyRequested = false, streamRejected = rejection != null)
     }
+
+    /**
+     * E01 适配：通话声音走媒体流，不走通话流。
+     * 2026-11-30 实车：车机接管通话声音后听不到（媒体声音正常）。这台车的蓝牙是 NForetek 的用户态协议栈（车机蓝牙组件），
+     * 手机一进入通话，原车蓝牙按 HFP 报的通话状态打开通话音频通道（SCO），系统就把 `STREAM_VOICE_CALL` 改道送到
+     * 原车蓝牙的 SCO 上；可通话声音其实是从 HiCar 传过来的，SCO 上什么都没有，于是静音。媒体流不受影响。
+     * 车主要改回去：设置里把声道号固定成别的号（按号建音轨在前面，不走到这里）。
+     * 只对已经确认是 E01 的车机这么做；别的车机、没查过之前照旧走通话流。
+     */
+    fun callOnMediaStream(): Boolean = io.github.gcbond.openhc.platform.bluetooth.E01BtBridge.knownE01() == true
 
     /** 按声道号建：抛异常或没初始化成功都算被拒（没初始化成功的当场释放）。 */
     private fun byStreamNumber(stream: Int, sampleRate: Int, channelMask: Int, bufferBytes: Int): Result<AudioTrack> {

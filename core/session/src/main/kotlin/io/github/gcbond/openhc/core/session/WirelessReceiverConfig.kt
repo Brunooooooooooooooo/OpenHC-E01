@@ -124,6 +124,14 @@ class WirelessTimeouts(
     val reconnectAnswerMillis: Long = 20_000,
     /** 车机主动回连：手机暂时拒绝之后，控制通道留着等手机上的确认（原厂车机拨通后也是等 120 秒）。 */
     val reconnectConfirmMillis: Long = 120_000,
+    /**
+     * 蓝牙控制通道连上后多久内握手必须完成，默认 nearby 层的 10 秒。
+     * E01 适配：车机主动回连时链路由车机侧蓝牙组件 代拨，应用只知道本地套接字通了，不知道蓝牙组件查完 SDP、
+     * RFCOMM 真正连上手机是哪一刻（蓝牙组件不回报）；它连上之前应用写出去的帧会被丢掉。
+     */
+    val bluetoothHandshakeMillis: Long = NearbySession.HANDSHAKE_TIMEOUT_MILLIS,
+    /** 车机当发起方时开头两帧每 2.5 秒重发一次，最多这么多次；要一直重发到时限就传足够大的数。 */
+    val bluetoothOpeningMaxResends: Int = NearbySession.OPENING_MAX_RESENDS,
 ) {
     init {
         require(
@@ -132,5 +140,7 @@ class WirelessTimeouts(
         ) {
             "超时必须为正"
         }
+        require(bluetoothHandshakeMillis > 0) { "超时必须为正" }
+        require(bluetoothOpeningMaxResends >= 0) { "重发次数不能为负" }
     }
 }

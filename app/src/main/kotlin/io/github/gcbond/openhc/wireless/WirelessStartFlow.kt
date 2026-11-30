@@ -91,10 +91,7 @@ internal class WirelessStartFlow(
     // 上面先判断了权限，lint 认不出这种写法。
     @SuppressLint("MissingPermission")
     fun requestEnableBluetooth() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !granted(WirelessPermissions.BLUETOOTH_CONNECT)) {
-            start()
-            return
-        }
+        // （安卓 12 起要先有「连接附近设备」权限，上游在这里查；E01 是安卓 5.1，不用。）
         launchQuietly(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), "打开蓝牙的系统框")
     }
 

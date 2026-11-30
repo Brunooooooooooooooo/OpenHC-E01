@@ -420,13 +420,7 @@ class WifiDirectGroupOwner(
         val finish = Runnable {
             if (finished) return@Runnable
             finished = true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                try {
-                    ch.close()
-                } catch (e: RuntimeException) {
-                    // 关不掉也无妨：进程退出时系统会清掉。
-                }
-            }
+            // WifiP2pManager.Channel.close() 是安卓 8.1 起的；E01（安卓 5.1）没有，渠道留给系统在进程退出时清。
             thread.quitSafely()
         }
         // 拆完组再把指定过的信道设回不限制（没指定过就直接收尾）。
@@ -617,7 +611,7 @@ class WifiDirectGroupOwner(
 
     private companion object {
         /** 安卓 6～9：组的频率只能靠指定信道定下来，读不回。 */
-        val legacy: Boolean get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+        val legacy: Boolean get() = true
 
         /** 车机 WiFi 关着时等它开的上限（停本地热点后一两秒才回来）。 */
         const val WIFI_ON_WAIT_MS = 3_000L

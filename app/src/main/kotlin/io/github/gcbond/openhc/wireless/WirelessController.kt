@@ -39,6 +39,12 @@ import io.github.gcbond.openhc.core.session.WirelessRunnerBridge
 import io.github.gcbond.openhc.input.MediaKeys
 import io.github.gcbond.openhc.platform.bluetooth.BleBeacon
 import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
+import io.github.gcbond.openhc.platform.bluetooth.E01BluetoothPower
+import io.github.gcbond.openhc.platform.bluetooth.E01BtDaemonLog
+import io.github.gcbond.openhc.platform.bluetooth.E01BtPhones
+import io.github.gcbond.openhc.platform.bluetooth.E01BtBridge
+import io.github.gcbond.openhc.platform.bluetooth.E01BtDialer
+import io.github.gcbond.openhc.platform.bluetooth.NullRfcommListener
 import io.github.gcbond.openhc.platform.bluetooth.RfcommClient
 import io.github.gcbond.openhc.platform.bluetooth.RfcommServer
 import io.github.gcbond.openhc.platform.log.Log
@@ -101,6 +107,11 @@ import kotlinx.coroutines.flow.update
  * 「退出后恢复车机 WiFi」开着时，热点关掉后由 [wifiRestore] 把车机 WiFi 开回来（安卓 10 起改为提示车主）。
  *
  * 另一个设置：「只用数据线连接」开着时完全不做无线（不拨手机、开始不了，手机还没连上的扫码等待立刻停）。
+ *
+ * E01（ALFUS OS，DiPlay 路线）：系统蓝牙是空的，应用启动时已把车机原装蓝牙组件换成替换版（[E01BtBridge]），
+ * 蓝牙连接全部经它的 `车机蓝牙拨号` 由车机去拨手机（[E01BtDialer]）。手机连不进车机，所以没有扫码、等手机自己连上来这两种方式：
+ * 用户点开始、或者界面在前台时有手机连上车机蓝牙（[E01BtPhones] 定时去问车机的蓝牙服务），就按「车机主动回连」拨它，
+ * 拨之前先等手机真的连回车机（换蓝牙组件时手机会断开再连回）。
  *
  * 线程：调度在自己的 [HandlerThread] 上串行执行，公开方法可以在任意线程调用（[sendInput] 在主线程，直接投到协议线程）。
  * 日志标签 `OpenHC-Wireless`。
@@ -223,6 +234,55 @@ class WirelessController(
         }
         // 清单里「手机蓝牙连上」的入口按设置启停（安装后第一次启动、设置在别处被改过时对齐）。
         handler.post { syncBluetoothReceiver() }
+        // E01：系统不会报「手机蓝牙连上」，自己定时问车机的蓝牙服务；界面在前台、有手机刚连上就由车机去拨。
+        handler.post {
+            if (e01BtMode()) {
+                E01BtPhones.warmup(app)
+                handler.postDelayed(btPoll, E01BT_POLL_MS)
+                // 蓝牙组件拨号只打在系统日志里，全车共用的缓冲很快冲掉：单独一个线程，无线连接期间边连边抄进诊断日志。
+                thread(name = "OpenHC-BtLog", isDaemon = true) {
+                    while (true) {
+                        Thread.sleep(E01BT_LOG_POLL_MS)
+                        runCatching { btLogPump.poll(SystemClock.elapsedRealtime()) }
+                            .onFailure { Log.w(TAG, "抄蓝牙组件日志出错：$it") }
+                    }
+                }
+            }
+        }
+    }
+
+    /** E01：抄蓝牙组件日志的时间窗和去重（[E01BtLogPump]）；取日志走 root 通道，所以只在 OpenHC-BtLog 线程上 poll。 */
+    private val btLogPump = E01BtLogPump(
+        fetch = { max -> E01BtDaemonLog.tail(max) },
+        emit = { line -> Log.i(BT_LOG_TAG, "蓝牙组件：$line") },
+    )
+
+    // ---------------------------------------------------------------- E01：状态和轮询（拨号规则见下面「车机拨手机」一节）
+
+    /** 最近一次问到的、连着车机蓝牙的手机（[btPoll] 维护；只在调度线程上改）。 */
+    @Volatile
+    private var btPhones: List<E01BtPhones.Phone> = emptyList()
+
+    /** 上次问到的、连着车机蓝牙的手机地址；新出现的才算「刚连上」。 */
+    private var btSeen: Set<String> = emptySet()
+
+    /** 用户点了开始、正在等手机连上车机蓝牙时的那次轮询。 */
+    private var btWait: Runnable? = null
+
+    private val btPoll = object : Runnable {
+        override fun run() {
+            handler.removeCallbacks(this)
+            if (e01BtMode() && attempt == null && btWait == null && !waitingForUi && uiVisible() && wirelessPrefs.connectOnBluetooth &&
+                !wirelessPrefs.wiredOnly
+            ) {
+                // 问车机蓝牙服务要走 binder，放到别的线程，调度线程只收结果。
+                thread(name = "OpenHC-BtPoll", isDaemon = true) {
+                    val phones = runCatching { E01BtPhones.snapshot() }.getOrDefault(emptyList())
+                    post { onBtPhones(phones) }
+                }
+            }
+            handler.postDelayed(this, E01BT_POLL_MS)
+        }
     }
 
     /** 发触摸用，主线程读。 */
@@ -234,11 +294,13 @@ class WirelessController(
     /**
      * 「开始无线连接」：亮二维码等扫码；最近连成功的那台手机蓝牙正连着车机时，同时由车机去拨它，谁先连上走谁
      * （手机自己回连在断开后一段时间内不会来，车机拨号不受这个限制）。运行时权限由界面先申请好（见 [WirelessStartFlow]）。
+     * E01 上没有扫码这条路（手机连不进车机的蓝牙）：直接由车机去拨连着车机蓝牙的手机，见 [startBtFromUser]。
      */
     fun start() = post {
         if (attempt != null) return@post
         cancelAutoRetry()
-        begin(Kind.MANUAL, dial = manualDialTarget())
+        cancelBtWait()
+        if (e01BtMode()) startBtFromUser() else begin(Kind.MANUAL, dial = manualDialTarget())
     }
 
     /**
@@ -256,9 +318,15 @@ class WirelessController(
     /** 「停止」：按顺序收尾。之后这次蓝牙连接里不再自动拨（手机蓝牙重新连上车机时再拨）。 */
     fun stop() = post {
         val current = attempt
+        val wasWaiting = cancelBtWait()
         apply(WirelessSignal.StopRequested)
         if (current == null) {
-            releaseForeground()
+            if (wasWaiting) {
+                userStopped = true
+                block(WirelessNotice.StartFailed("已停止等手机"))
+            } else {
+                releaseForeground()
+            }
             return@post
         }
         Log.i(TAG, "用户停止第 ${current.id} 次无线连接")
@@ -320,6 +388,7 @@ class WirelessController(
     fun onWiredOnlyChanged() = post {
         syncBluetoothReceiver()
         cancelAutoRetry()
+        if (cancelBtWait()) userStopped = true
         if (!wirelessPrefs.wiredOnly) {
             refreshIdleStatus("关掉了只用数据线连接")
             return@post
@@ -341,6 +410,7 @@ class WirelessController(
     /** 设置里切了「自动连接手机」。 */
     fun onConnectOnBluetoothChanged() = post {
         syncBluetoothReceiver()
+        if (!wirelessPrefs.connectOnBluetooth && cancelBtWait()) userStopped = true
         refreshIdleStatus("切了自动连接手机")
     }
 
@@ -371,7 +441,8 @@ class WirelessController(
             return@post
         }
         cancelAutoRetry()
-        begin(Kind.MANUAL)
+        cancelBtWait()
+        if (e01BtMode()) startBtFromUser() else begin(Kind.MANUAL)
     }
 
     /** 投屏视图换算好的触摸（主线程）。回控就绪前不发；发送在协议线程上做，异常就地接住。 */
@@ -446,8 +517,11 @@ class WirelessController(
         reconnect: ReconnectTarget? = null,
         resumeWiredAfter: Boolean = false,
         dial: ReconnectTarget? = null,
+        /** E01 上用户点「开始」走的也是「车机主动回连」；标上之后开始不了的原因照「用户开始」那样显示出来。 */
+        userInitiated: Boolean = false,
     ) {
         if (attempt != null) return
+        beginUserInitiated = userInitiated
         userStopped = false
         if (wirelessPrefs.wiredOnly) return blocked(kind, WirelessNotice.WiredOnly, AutoHold.WIRED_ONLY)
         if (wiredActive()) return blocked(kind, WirelessNotice.WiredActive, AutoHold.WIRED_ACTIVE)
@@ -461,25 +535,34 @@ class WirelessController(
             is IdentityLoader.Result.Invalid ->
                 return blocked(kind, WirelessNotice.IdentityInvalid(loaded.reason), AutoHold.IDENTITY_MISSING)
         }
-        // E01 适配：临时接管蓝牙——停 车机蓝牙组件 蓝牙组件，让 Bluedroid 接管芯片，RFCOMM 才能用。
-        // HiCar 蓝牙只用于认证阶段（几秒），认证后数据走 WiFi，然后重启 车机蓝牙组件 恢复蓝牙电话/音乐。
-        currentBtTakeover = io.github.gcbond.openhc.platform.bluetooth.E01BluetoothTakeover(app)
-        if (currentBtTakeover!!.takeOver()) {
-            Log.i(TAG, "[$kind] 蓝牙适配成功，RFCOMM 可用")
-        } else {
-            Log.w(TAG, "[$kind] 蓝牙适配失败，继续尝试标准流程")
+        // E01（DiPlay 路线）：蓝牙走车机侧蓝牙组件，应用启动时已经把原车进程换掉（见 E01BtBridge）。
+        // 手机连不进车机，只能车机去拨：所以没有「等扫码」「等手机自己连上来」这两种开始方式。
+        val 车机蓝牙组件 = e01BtMode()
+        if (车机蓝牙组件) {
+            if (kind == Kind.AUTO) return blocked(kind, WirelessNotice.StartFailed(E01BT_NO_LISTEN), AutoHold.START_FAILED)
+            if (reconnect == null) return blocked(kind, WirelessNotice.StartFailed(E01BT_NO_TARGET), AutoHold.START_FAILED)
         }
-        // 接管后 Bluedroid 直接管芯片，adapter 和 isEnabled 都应该正常了
-        val adapter: BluetoothAdapter = BluetoothStatus.adapter(app) ?: run {
-            Log.w(TAG, "BluetoothAdapter 为 null，尝试通过 root 启动蓝牙服务")
-            E01RootShell.execute("svc bluetooth enable", 3_000L)
-            Thread.sleep(2000)
+        val adapter: BluetoothAdapter? = if (车机蓝牙组件) {
+            // 系统蓝牙适配器在这台车上是空的，只是留着给别的代码看；不能用。
             BluetoothStatus.adapter(app)
-                ?: return blocked(kind, WirelessNotice.BluetoothUnsupported, AutoHold.BLUETOOTH_OFF)
+        } else {
+            BluetoothStatus.adapter(app) ?: run {
+                Log.w(TAG, "BluetoothAdapter 为 null，尝试通过 root 启动蓝牙服务")
+                E01RootShell.execute("svc bluetooth enable", 3_000L)
+                Thread.sleep(2000)
+                BluetoothStatus.adapter(app)
+                    ?: return blocked(kind, WirelessNotice.BluetoothUnsupported, AutoHold.BLUETOOTH_OFF)
+            }
         }
-        // 读蓝牙地址：adapter.address 可能返回 null（车机蓝牙组件 模式下），手填的兜底
         val systemAddress = DeviceInfo.systemBluetoothAddress()
-        val bluetooth = BluetoothAddressPolicy.chooseForWireless(systemAddress, settings.manualBluetoothAddress)
+        // 无线用系统里读到的真实地址；手填的只在读不到时用。
+        // E01 例外：这台车机上手机扫不了码，第一次配对只能走数据线，而有线用的是手填的地址；车机地址参与算设备 ID，
+        // 无线换一个地址手机就不认这台车了。所以 E01 上无线和有线用同一个（手填优先），配对记录才接得上。
+        val bluetooth = if (车机蓝牙组件) {
+            BluetoothAddressPolicy.choose(systemAddress, settings.manualBluetoothAddress)
+        } else {
+            BluetoothAddressPolicy.chooseForWireless(systemAddress, settings.manualBluetoothAddress)
+        }
         val address = bluetooth.address
             ?: return blocked(kind, WirelessNotice.BluetoothAddressMissing, AutoHold.BLUETOOTH_ADDRESS_MISSING)
         // 无线用系统里读到的真实地址；手填的只在读不到时用。手填的像编出来的地址时，界面提醒一句。
@@ -490,6 +573,16 @@ class WirelessController(
         val addressMismatch = bluetooth.source == BluetoothSource.MANUAL && BluetoothAddressPolicy.isLocallyAdministered(address)
         if (addressMismatch) {
             Log.w(TAG, "读不到系统里的蓝牙地址，用的是手填的；它像是编出来的地址，不是车机真实地址时扫码后不会有反应")
+        }
+        if (车机蓝牙组件) {
+            // E01：车机地址以原车蓝牙应用报的为准；探到的和这次用的不一样时记下来（手机认车靠的是这个地址）。
+            E01BtPhones.localAddress?.let { own ->
+                if (!own.equals(address, ignoreCase = true)) {
+                    Log.w(TAG, "原车蓝牙应用报的车机蓝牙地址是 $own，这次用的是手填的 ${MacText.mask(address)}（E01 上无线和有线用同一个地址）")
+                } else {
+                    Log.i(TAG, "车机蓝牙地址 ${MacText.mask(address)} 和原车蓝牙应用报的一致")
+                }
+            }
         }
         val wifi = WifiStatus.read(app)
         val missing = WirelessPermissions.missing(Build.VERSION.SDK_INT) { granted(it) }
@@ -504,7 +597,9 @@ class WirelessController(
             return blocked(kind, WirelessNotice.TrustStoreUnavailable(e.message ?: e.javaClass.simpleName), AutoHold.START_FAILED)
         }
         if (kind != Kind.MANUAL && trustStore.peerCount == 0) {
-            return blocked(kind, WirelessNotice.StartFailed("没有配对过的手机"), AutoHold.NO_PAIRED_PHONE)
+            // E01 上手机连不进车机的蓝牙，扫二维码配对这条路走不通：第一次配对只能用数据线。
+            val reason = if (车机蓝牙组件) E01BT_NO_PAIRED_PHONE else "没有配对过的手机"
+            return blocked(kind, WirelessNotice.StartFailed(reason), AutoHold.NO_PAIRED_PHONE)
         }
         val fullScreen = settings.fullScreen
         val display = try {
@@ -521,7 +616,7 @@ class WirelessController(
         Log.i(TAG, "画布 ${display.width}x${display.height}（全屏${if (fullScreen) "开" else "关"}）")
         val clarity = ClarityPreferences(app).clarity
         val audio = AudioPreferences(app).toSettings()
-        // E01 适配：BLE 广播已弃用，adapter 可能为 null（车机蓝牙组件 模式），不影响 RFCOMM 连接
+        // E01：没有系统蓝牙适配器（车机蓝牙组件 模式），不影响车机主动拨手机
         val beacon = if (kind == Kind.RECONNECT || adapter == null) null else beaconPlan(kind, adapter)
         if (kind == Kind.AUTO && beacon == null) {
             return blocked(kind, WirelessNotice.StartFailed("发不了 BLE 广播"), AutoHold.ADVERTISING_UNSUPPORTED)
@@ -535,7 +630,7 @@ class WirelessController(
                 supportsUsb = true,
                 touchInput = true,
                 mediaKeyInput = MediaKeyPreferences(app).enabled,
-                timeouts = WirelessNetworkPlan.timeouts(),
+                timeouts = WirelessNetworkPlan.timeouts(daemonDial = 车机蓝牙组件),
                 audio = audio,
             )
         } catch (e: IllegalArgumentException) {
@@ -553,15 +648,17 @@ class WirelessController(
         val directGroup = carHotspot == null && wirelessPrefs.usesWifiDirect
         val current = Attempt(
             ++attemptCounter, kind, config, adapter, identity.host, beacon, bluetoothTrigger, reconnect, resumeWiredAfter, directGroup,
-            carHotspot, dial,
+            carHotspot, dial, 车机蓝牙组件,
         )
         attempt = current
+        if (车机蓝牙组件) btLogPump.window(SystemClock.elapsedRealtime(), E01BT_LOG_WINDOW_MS)
         // 点「开始」顺带拨的也记进拨号规则：自动拨号不再叠着拨这台手机。
         (reconnect ?: dial)?.let { triggers.commitDial(it.address, SystemClock.elapsedRealtime()) }
         inputTarget = current
         Log.i(
             TAG,
             "第 ${current.id} 次无线连接（${when (kind) { Kind.AUTO -> "等已配对的手机回连"; Kind.RECONNECT -> "车机主动回连"; Kind.MANUAL -> "用户开始" }}）：" +
+                (if (车机蓝牙组件) "蓝牙走车机侧蓝牙组件（${E01BtBridge.status(app) ?: "蓝牙组件还没换"}），" else "") +
                 "蓝牙地址来源 ${bluetooth.source}，deviceId ${config.deviceId.take(4)}…，" +
                 "画布 ${display.width}x${display.height}@${display.fps} dpi ${display.dpi}（界面大小 ${settings.uiScalePercent}%），系统 ${Build.VERSION.SDK_INT}，$wifi，" +
                 "已配对手机 ${trustStore.peerCount} 台，声音 ${audio ?: "关"}，手机加入的网络 ${when { carHotspot != null -> "车机自带热点（试验，$carHotspot）"; directGroup -> "WiFi 直连组（试验）"; else -> "本地热点" }}，" +
@@ -587,7 +684,7 @@ class WirelessController(
 
     /** 开始不了：用户开始的显示原因；自动进入的只记日志、界面上一行说明。 */
     private fun blocked(kind: Kind, notice: WirelessNotice, hold: AutoHold) {
-        if (kind == Kind.MANUAL) return block(notice)
+        if (kind == Kind.MANUAL || beginUserInitiated) return block(notice)
         Log.i(TAG, "自动回连这次不进入等待：$hold（$notice）")
         setAutoHold(hold)
         releaseForeground()
@@ -640,6 +737,7 @@ class WirelessController(
             Log.i(TAG, "点过停止，回到界面不自动拨；手机蓝牙重新连上车机时再拨（$why）")
             return
         }
+        if (e01BtMode()) return btDialIfConnected(why)
         val last = wirelessPrefs.lastPhone ?: return
         val connected = BluetoothStatus.adapter(app)?.let { phoneConnected(it, last) }
         if (connected == false) {
@@ -682,6 +780,152 @@ class WirelessController(
         beginReconnect(address, why, preemptWired = true)
     }
 
+    // ---------------------------------------------------------------- E01：经车机侧蓝牙组件 由车机拨手机
+
+    /** 这台车是不是 E01（车机原装蓝牙组件已换成替换版）：是的话无线连接只走「车机去拨连着车机蓝牙的手机」这一条路。 */
+    private fun e01BtMode(): Boolean = E01BtBridge.isE01(app)
+
+    /**
+     * E01 上用户点「开始无线连接」：有连着车机蓝牙（电话或音乐）的手机就由车机去拨它；没有就等一会儿
+     * （蓝牙组件刚换掉时手机要十几秒才连回车机），等不到把原因显示出来。这里没有扫码这条路：手机连不进车机的蓝牙。
+     */
+    private fun startBtFromUser() {
+        btPhones = runCatching { E01BtPhones.snapshot() }.getOrDefault(emptyList())
+        if (!E01BtBridge.isReady(app)) {
+            Log.i(TAG, "车机侧蓝牙组件还没就绪（${E01BtBridge.status(app) ?: "还没发起"}），拨号前会先等它")
+        }
+        btTarget(allowKnown = false)?.let { target ->
+            Log.i(TAG, "用户开始：车机去拨连着车机蓝牙的手机（${MacText.mask(target.address)}）")
+            return begin(Kind.RECONNECT, reconnect = target, userInitiated = true)
+        }
+        val last = wirelessPrefs.lastPhone
+        if (last != null) {
+            // 没有手机连着，但有最近用无线连成功过的：拨它，拨之前先等它连回车机蓝牙。
+            Log.i(TAG, "用户开始：没有手机连着车机蓝牙，等最近连成功的那台（${MacText.mask(last)}）连回来再拨")
+            return begin(Kind.RECONNECT, reconnect = ReconnectTarget(last, E01BtPhones.tagFor(last)), userInitiated = true)
+        }
+        // 哪条服务都不报连接状态时，车机原装蓝牙组件配置里记着的那台手机也试一下（拨之前先等 45 秒）。
+        btPhones.filter { !it.connected }.singleOrNull()?.let { phone ->
+            Log.i(TAG, "用户开始：没有服务报哪台手机连着，试一下配置里记着的 $phone")
+            return begin(Kind.RECONNECT, reconnect = ReconnectTarget(phone.address, phone.tag), userInitiated = true)
+        }
+        Log.i(TAG, "用户开始：现在没有连着车机蓝牙的手机，等它连上（最多 ${E01BT_WAIT_PHONE_MS / 1000} 秒）")
+        block(
+            WirelessNotice.StartFailed(
+                "正在等手机连上车机蓝牙（最多 ${E01BT_WAIT_PHONE_MS / 1000} 秒）…" +
+                    "请确认手机蓝牙开着、已经和车机配对（能用车机打电话、听歌）",
+            ),
+        )
+        waitBtPhone(userInitiated = true)
+    }
+
+    /**
+     * E01：现在该拨哪台手机。连着车机蓝牙的手机里优先「用无线连成功过的」，其次是唯一连着的那台；
+     * [allowKnown]：一台都没连着时，最近用无线连成功过的手机也可以（拨之前会等它连回来）。没有返回 null。
+     */
+    private fun btTarget(allowKnown: Boolean): ReconnectTarget? {
+        val phones = btPhones.filter { it.connected }
+        val known = wirelessPrefs.knownPhones
+        val phone = phones.firstOrNull { it.address in known }
+            ?: phones.singleOrNull()
+            ?: phones.firstOrNull()
+        if (phone == null) {
+            val last = wirelessPrefs.lastPhone
+            return if (allowKnown && last != null) ReconnectTarget(last, E01BtPhones.tagFor(last)) else null
+        }
+        if (phones.size > 1) Log.i(TAG, "连着车机蓝牙的手机有多台，拨 $phone；其余：${phones.filter { it !== phone }}")
+        if (!phone.nameKnown) Log.w(TAG, "查不到这台手机的蓝牙名，请手机开认证子通道时用「${phone.tag}」当标签：$phone")
+        return ReconnectTarget(phone.address, phone.tag)
+    }
+
+    /** E01 上界面回到前台、设置页回来：「自动连接手机」开着就拨连着车机蓝牙的手机（冷却、一次蓝牙连接只拨一次照旧）。 */
+    private fun btDialIfConnected(why: String) {
+        val target = btTarget(allowKnown = false)
+        if (target == null) {
+            Log.i(TAG, "没有连着车机蓝牙的手机，不拨（$why）")
+            return
+        }
+        when (val decision = triggers.onUiShown(target.address, setOf(target.address), SystemClock.elapsedRealtime())) {
+            is ReconnectTriggers.Decision.Dial -> beginReconnect(decision.address, "$why（手机连着车机蓝牙）", preemptWired = true)
+            is ReconnectTriggers.Decision.Skip -> Log.i(TAG, "不自动拨（$why）：${decision.reason}")
+        }
+    }
+
+    /** 定时问一次车机蓝牙服务（E01）：有手机刚连上、蓝牙组件已就绪、界面在前台，就由车机去拨它。 */
+    private fun onBtPhones(phones: List<E01BtPhones.Phone>) {
+        val before = btPhones.filter { it.connected }.map { it.address }.toSet()
+        btPhones = phones
+        val connected = phones.filter { it.connected }.map { it.address }.toSet()
+        if (before != connected) refreshIdleStatus("车机蓝牙上的手机变了")
+        // 蓝牙组件没换好之前不拨；也不把现在的手机记成「见过」——换蓝牙组件时手机会断开再连回，连回那一下才算新的连接。
+        if (!E01BtBridge.isReady(app)) return
+        if (attempt != null || btWait != null || waitingForUi || !wirelessPrefs.connectOnBluetooth || wirelessPrefs.wiredOnly) {
+            btSeen = connected
+            return
+        }
+        val fresh = connected - btSeen
+        btSeen = connected
+        if (fresh.isEmpty()) return
+        if (userStopped) {
+            Log.i(TAG, "点过停止，手机连上车机蓝牙也不自动拨（${fresh.joinToString { MacText.mask(it) }}）")
+            return
+        }
+        for (address in fresh.sorted()) {
+            when (val decision = triggers.onBluetoothConnected(address, setOf(address), SystemClock.elapsedRealtime())) {
+                is ReconnectTriggers.Decision.Dial -> {
+                    Log.i(TAG, "手机连上了车机蓝牙（${MacText.mask(address)}），车机去拨它")
+                    return beginReconnect(decision.address, "手机连上了车机蓝牙", preemptWired = false)
+                }
+                is ReconnectTriggers.Decision.Skip -> Log.i(TAG, "手机连上了车机蓝牙，不拨：${decision.reason}")
+            }
+        }
+    }
+
+    /** E01：用户点了开始但还没有能拨的手机，每 [E01BT_POLL_MS] 看一次，等到就拨；等不到显示原因。[deadline] 是放弃的时刻。 */
+    private fun waitBtPhone(userInitiated: Boolean, deadline: Long = SystemClock.elapsedRealtime() + E01BT_WAIT_PHONE_MS) {
+        if (btWait != null || attempt != null) return
+        val deadline = SystemClock.elapsedRealtime() + E01BT_WAIT_PHONE_MS
+        val poll = object : Runnable {
+            override fun run() {
+                btWait = null
+                // 套一层 post：开始之后照常对一遍热点待命。
+                post {
+                    if (attempt != null || btWait != null) return@post
+                    btPhones = runCatching { E01BtPhones.snapshot() }.getOrDefault(emptyList())
+                    val target = btTarget(allowKnown = false)
+                    if (target != null) {
+                        Log.i(TAG, "手机连上车机蓝牙了，车机去拨（${MacText.mask(target.address)}）")
+                        return@post begin(Kind.RECONNECT, reconnect = target, userInitiated = userInitiated)
+                    }
+                    // 车机蓝牙关着时手机连不上车机，等 45 秒也没用：直接说原因（2026-11-29 实车）。
+                    if (E01BluetoothPower.on() == false) {
+                        if (userInitiated) block(WirelessNotice.StartFailed(E01BT_BLUETOOTH_OFF)) else refreshIdleStatus("车机蓝牙关着")
+                        return@post
+                    }
+                    if (SystemClock.elapsedRealtime() >= deadline) {
+                        if (userInitiated) {
+                            block(WirelessNotice.StartFailed(E01BT_NO_PHONE))
+                        } else {
+                            refreshIdleStatus("等手机连上车机蓝牙超时")
+                        }
+                        return@post
+                    }
+                    waitBtPhone(userInitiated, deadline)
+                }
+            }
+        }
+        btWait = poll
+        handler.postDelayed(poll, E01BT_POLL_MS)
+    }
+
+    /** 不再等手机；刚才在等返回 true。 */
+    private fun cancelBtWait(): Boolean {
+        val poll = btWait ?: return false
+        btWait = null
+        handler.removeCallbacks(poll)
+        return true
+    }
+
     /**
      * 拨 [address]：先判前置条件（不满足只在界面上一行说明，不弹界面），有线在等插线时按 [preemptWired] 请它让出，
      * 界面不在前台先带到前台、等 [SURFACE_WAIT_MS] 后确认界面真出来了再拨（出不来就不拨：开不了热点，拨了也白拨、手机还会记一次失败）。
@@ -721,7 +965,12 @@ class WirelessController(
             return giveUp()
         }
         val adapter = BluetoothStatus.adapter(app)
-        val name = adapter?.let { phoneName(it, address) }
+        // E01：手机名问车机的蓝牙服务（见 E01BtPhones）；别的车机问系统蓝牙适配器。
+        val name = if (e01BtMode()) {
+            btPhones.firstOrNull { it.address.equals(address, ignoreCase = true) }?.tag ?: E01BtPhones.tagFor(address)
+        } else {
+            adapter?.let { phoneName(it, address) }
+        }
         if (name == null) {
             Log.i(TAG, "${if (adapter == null) "车机没有蓝牙" else "读不到这台手机的蓝牙名"}，不拨（$why）")
             return giveUp()
@@ -818,6 +1067,8 @@ class WirelessController(
         val adapter = BluetoothStatus.adapter(app)
         val sdk = Build.VERSION.SDK_INT
         val address = BluetoothAddressPolicy.chooseForWireless(DeviceInfo.systemBluetoothAddress(), settings.manualBluetoothAddress).address
+        // E01：系统蓝牙适配器是空的，蓝牙在车机侧蓝牙组件手里；连着车机蓝牙的手机都能拨，不限「用无线连成功过的」。
+        val 车机蓝牙组件 = e01BtMode()
         return ReconnectPolicy.Conditions(
             enabled = forDial || wirelessPrefs.connectOnBluetooth,
             wiredOnly = wirelessPrefs.wiredOnly,
@@ -825,9 +1076,9 @@ class WirelessController(
             hotspotSupported = WirelessNetworkPlan.hotspotSupported(sdk),
             identityLoaded = IdentityLoader.load(app) is IdentityLoader.Result.Loaded,
             bluetoothAddressKnown = address != null,
-            bluetoothOn = BluetoothStatus.state(adapter) == BluetoothStatus.State.ON,
+            bluetoothOn = if (车机蓝牙组件) E01BtBridge.isStarted() else BluetoothStatus.state(adapter) == BluetoothStatus.State.ON,
             permissionsGranted = WirelessPermissions.missing(sdk) { granted(it) }.isEmpty(),
-            knownPhones = if (forDial) 1 else wirelessPrefs.knownPhones.size,
+            knownPhones = if (车机蓝牙组件 || forDial) 1 else wirelessPrefs.knownPhones.size,
             overlayGranted = forDial || overlayGranted(),
         )
     }
@@ -905,7 +1156,8 @@ class WirelessController(
         val id: Int,
         val kind: Kind,
         config: WirelessReceiverConfig,
-        adapter: BluetoothAdapter,
+        /** 系统蓝牙适配器；E01 上为 null（蓝牙走车机侧蓝牙组件，[车机蓝牙组件]）。 */
+        adapter: BluetoothAdapter?,
         host: HostIdentity,
         beaconOptions: ReconnectBeacon.Options?,
         /** 这次等待是这台手机的经典蓝牙连上才开始的（地址），其他为 null。 */
@@ -920,6 +1172,8 @@ class WirelessController(
         val carHotspot: CarHotspotSettings? = null,
         /** 扫码等待时同时由车机去拨的手机（[Kind.MANUAL] 点「开始」时），其他为 null。 */
         val dial: ReconnectTarget? = null,
+        /** E01：蓝牙经车机侧蓝牙组件 的 `车机蓝牙拨号`（见 [E01BtDialer]），不走系统蓝牙。 */
+        val 车机蓝牙组件: Boolean = false,
     ) {
         /** 投屏开始过。 */
         var projected = false
@@ -949,14 +1203,37 @@ class WirelessController(
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
             openRfcomm = { name, uuid, events ->
-                // E01 适配：蓝牙已通过 E01BluetoothTakeover 接管（车机蓝牙组件 停了，Bluedroid 接管），
-                // 标准 RFCOMM 现在可以正常工作了。
-                RfcommServer(adapter, name, uuid, events, "OpenHC-Rfcomm-$id")
+                val systemAdapter = adapter
+                if (车机蓝牙组件 || systemAdapter == null) {
+                    // E01：手机连不进车机，开不了监听；会话只在手机自己回头请求开认证子通道时才会走到这里。
+                    Log.w(TAG, "[$id] 会话要开蓝牙监听（$name），这台车机上开不了")
+                    NullRfcommListener(events)
+                } else {
+                    RfcommServer(systemAdapter, name, uuid, events, "OpenHC-Rfcomm-$id")
+                }
             },
             dialRfcomm = { address, uuid, channel, events ->
-                val byChannel = channel.takeUnless { DebugOverrides.forceRfcommSdp }
-                if (channel != null && byChannel == null) Log.i(TAG, "[$id] 调试开关：认证子通道改按 SDP 查")
-                RfcommClient(adapter, address, uuid, events, "OpenHC-Wireless-$id-dial", byChannel)
+                val systemAdapter = adapter
+                if (车机蓝牙组件 || systemAdapter == null) {
+                    // E01：经车机侧蓝牙组件 的 车机蓝牙拨号 去拨。认证子通道（给了通道号的）用 selector 3（UUID FE36）。
+                    val auth = channel != null
+                    if (auth) Log.i(TAG, "[$id] 认证子通道：车机按手机给的通道 $channel 去拨（蓝牙组件按 UUID FE36 查同一个服务）")
+                    lateinit var client: E01BtDialer
+                    client = E01BtDialer(
+                        selector = if (auth) E01BtDialer.SELECTOR_AUTH else E01BtDialer.SELECTOR_CONTROL,
+                        remoteAddress = address,
+                        events = events,
+                        threadName = "OpenHC-Wireless-$id-e01bt-${if (auth) "auth" else "ctrl"}",
+                        // 控制通道是第一条：先等车机侧蓝牙组件就绪、手机连回车机蓝牙（换蓝牙组件后手机要十几秒才连回）。
+                        gate = if (auth) null else ({ E01BtPhones.awaitDialable(app, address, E01BT_WAIT_PHONE_MS) { client.isClosed() } }),
+                        retryBudgetMillis = if (auth) 6_000L else 20_000L,
+                    )
+                    client
+                } else {
+                    val byChannel = channel.takeUnless { DebugOverrides.forceRfcommSdp }
+                    if (channel != null && byChannel == null) Log.i(TAG, "[$id] 调试开关：认证子通道改按 SDP 查")
+                    RfcommClient(systemAdapter, address, uuid, events, "OpenHC-Wireless-$id-dial", byChannel)
+                }
             },
             // 会话在手机认证通过后才要热点；无线开着时热点已经先开好留着，这里直接接手。之前排的「恢复车机 WiFi」作废。
             startHotspot = { events ->
@@ -1000,13 +1277,16 @@ class WirelessController(
 
         /** 手机经蓝牙连上过。 */
         var phoneSeen = false
+
+        /** E01 适配：蓝牙控制通道的握手完成了（这时才开热点，见 [syncHotspotStandby]）。 */
+        var btHandshake = false
         var stopReason: StopReason? = null
 
         /** BLE 广播和 GATT 服务端；这次不发广播为 null。只在调度线程上用。 */
         val beacon: ReconnectBeacon? = beaconOptions?.let { options ->
             ReconnectBeacon(
                 context = app,
-                adapter = adapter,
+                adapter = checkNotNull(adapter) { "没有系统蓝牙适配器时不该发广播" },
                 host = host,
                 options = options,
                 sequence = { nextBeaconSequence() },
@@ -1088,6 +1368,11 @@ class WirelessController(
         if (current !== attempt || current.finished) return
         apply(WirelessSignal.Session(event))
         when (event) {
+            // 蓝牙握手完成：E01 上热点这时候才开（见 syncHotspotStandby）。
+            is SessionEvent.ControlHandshakeCompleted -> {
+                current.btHandshake = true
+                syncHotspotStandby()
+            }
             // 投屏开始了才算连成功：记下这台手机，之后「自动连接手机」就会拨它。
             is SessionEvent.VideoStarted -> {
                 current.projected = true
@@ -1200,18 +1485,11 @@ class WirelessController(
         afterAttempt(current)
     }
 
-    @Volatile private var currentBtTakeover: io.github.gcbond.openhc.platform.bluetooth.E01BluetoothTakeover? = null
+    /** 正在开始的这次是不是用户点「开始」发起的（见 [begin] 的 userInitiated）；调度线程上用。 */
+    private var beginUserInitiated = false
 
     /** 一次连接收尾之后：回到空闲（更新空闲说明、退出前台）。 */
     private fun afterAttempt(current: Attempt) {
-        // E01 适配：恢复 车机蓝牙组件 蓝牙组件——HiCar 蓝牙认证阶段已结束（数据改走 WiFi），
-        // 重启 车机蓝牙组件 让车机蓝牙电话/音乐恢复。
-        try {
-            currentBtTakeover?.release()
-            currentBtTakeover = null
-        } catch (e: Throwable) {
-            Log.w(TAG, "恢复 车机蓝牙组件 失败: ${e.message}")
-        }
         // 热点跟着连接走：连接结束就关、复查车机 WiFi（见 [syncHotspotStandby]）。不再自动回到等待。
         lastEndByUser = current.stopReason == StopReason.USER
         current.phoneAddress?.let { triggers.onSessionEnded(it, current.projected, stoppedByUser = lastEndByUser) }
@@ -1291,10 +1569,11 @@ class WirelessController(
     private fun syncHotspotStandby() {
         val current = attempt
         // 车机主动回连要等车机连上手机的蓝牙控制通道才开：手机不在旁边时不顶掉车机自己的 WiFi。
-        // 建直连组的连接不开热点（开热点会停掉车机 WiFi，组就建不起来了）。
-        // 用车机自带热点的连接也不开：开本地热点会把车主开的热点挤掉。
+        // E01 适配：这台车的 WiFi 和蓝牙共用一颗芯片，开热点要先 `svc wifi disable` 再 setWifiApEnabled，
+        // 实车 2026-11-29 它正好压在蓝牙握手那 5 秒里（单射频一折腾，手机那头就收不到车机的握手帧了）；
+        // 车机侧蓝牙组件这条路上改成蓝牙握手完成以后才开热点（DiPlay 在这台车上也是先等蓝牙链路就绪再开热点）。
         val wanted = current != null && !current.directGroup && current.carHotspot == null &&
-            (current.kind != Kind.RECONNECT || current.phoneSeen) &&
+            (if (e01BtMode()) current.phoneSeen && current.btHandshake else (current.kind != Kind.RECONNECT || current.phoneSeen)) &&
             !wirelessPrefs.wiredOnly && !wiredActive()
         if (wanted == hotspotStandby) return
         hotspotStandby = wanted
@@ -1333,6 +1612,30 @@ class WirelessController(
         /** 广播序列号的取值个数（1 字节）。 */
         const val SEQUENCE_RANGE = 256
         const val WATCH_SLICE_MS = 60_000L
+
+        /** E01：拨号前最多等这么久，让车机侧蓝牙组件就绪、手机连回车机蓝牙（DiPlay 实测手机 15 秒内连回）。 */
+        const val E01BT_WAIT_PHONE_MS = 45_000L
+
+    /** E01：抄蓝牙组件日志（标签 车机蓝牙组件）用的标签、间隔，和每次无线连接打开的时间窗（够从拨号到结束）。 */
+    const val BT_LOG_TAG = "OpenHC-Bt"
+    const val E01BT_LOG_POLL_MS = 2_000L
+    const val E01BT_LOG_WINDOW_MS = 180_000L
+
+        /** E01：多久问一次车机蓝牙服务。 */
+        const val E01BT_POLL_MS = 2_000L
+
         const val FOREGROUND_FAILED = "前台服务启动失败"
+
+        const val E01BT_NO_PHONE = "没有手机连着车机蓝牙。请确认手机蓝牙开着、已经和车机配对（能用车机打电话、听歌），再点「开始无线连接」"
+
+        /** E01：车机蓝牙本身关着（车机侧蓝牙组件就绪不了，手机也连不上车机）。 */
+        const val E01BT_BLUETOOTH_OFF = "车机蓝牙关着。请先在车机的设置里打开蓝牙（安卓自带的设置打不开），再点「开始无线连接」"
+
+        const val E01BT_NO_LISTEN = "这台车机的蓝牙只能由车机去拨手机，等不了手机自己连上来"
+
+        const val E01BT_NO_TARGET = "没有可以拨的手机：先让手机和车机蓝牙连上（能用车机打电话、听歌）"
+
+        const val E01BT_NO_PAIRED_PHONE = "请先用数据线连一次完成配对，之后才能无线连。这台车机的蓝牙只能由车机去拨手机，" +
+            "手机扫二维码连不进来；有线和无线共用配对记录"
     }
 }

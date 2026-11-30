@@ -264,6 +264,9 @@ class AudioPlayer(
             }
         } catch (e: Exception) {
             emit(Event.Failed("${e.javaClass.simpleName}：${e.message}", fatal = true))
+        } catch (e: LinkageError) {
+            // 车机系统缺哪个新接口：只让这次音频结束、写明缺什么，别把整个应用带崩（画面、触摸照常）。
+            emit(Event.Failed("车机系统没有这个接口（${e.javaClass.simpleName}：${e.message}）", fatal = true))
         } finally {
             release()
         }
@@ -302,10 +305,12 @@ class AudioPlayer(
                 frameBytes = frameBytes,
                 minimumBytes = minimum,
                 requestedBytes = requested,
-                bufferFrames = created.bufferSizeInFrames,
-                capacityFrames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) created.bufferCapacityInFrames else null,
+                // E01 是安卓 5.1：getBufferSizeInFrames（6.0）、bufferCapacityInFrames（7.0）、performanceMode（8.0）都没有，
+                // 缓冲帧数按申请的字节数折算，另两项不报。
+                bufferFrames = requested / frameBytes,
+                capacityFrames = null,
                 lowLatencyRequested = built.lowLatencyRequested,
-                performanceMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) created.performanceMode else null,
+                performanceMode = null,
                 attributesNote = built.route,
             ),
         )
@@ -334,7 +339,6 @@ class AudioPlayer(
             timestampNanos = if (stamped) timestamp.nanoTime else 0L,
             nowNanos = System.nanoTime(),
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) trackUnderruns = t.underrunCount
     }
 
     /** 队列里的帧按输入采样率计；解码输出的采样率和输入不同时换算到音轨的采样率。 */
@@ -359,7 +363,8 @@ class AudioPlayer(
         }
         var done = 0
         while (done < length && !closed) {
-            val n = t.write(data, offset + done, length - done, AudioTrack.WRITE_BLOCKING)
+            // 三参数的 write 本来就是阻塞写（带写入方式的四参数 write 是 6.0 才有的）。
+            val n = t.write(data, offset + done, length - done)
             if (n < 0) {
                 fatal("AudioTrack.write 返回 $n")
                 return

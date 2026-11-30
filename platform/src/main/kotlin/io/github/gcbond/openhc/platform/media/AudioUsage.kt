@@ -67,13 +67,9 @@ fun AudioUsage.attributes(): AudioAttributes {
         AudioUsage.MEDIA -> builder.setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
         AudioUsage.NAVIGATION -> builder.setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-        AudioUsage.ASSISTANT -> builder.setUsage(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                AudioAttributes.USAGE_ASSISTANT
-            } else {
-                AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
-            },
-        ).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        // E01 是安卓 5.1，没有 USAGE_ASSISTANT（8.0 起），语音助手按提示音走。
+        AudioUsage.ASSISTANT -> builder.setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         AudioUsage.CALL -> builder.setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         AudioUsage.RINGTONE -> builder.setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)

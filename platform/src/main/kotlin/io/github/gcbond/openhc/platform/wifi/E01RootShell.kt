@@ -20,14 +20,19 @@ object E01RootShell {
     private const val MAX_COMMAND_BYTES = 220
     const val TIMEOUT_MILLIS = 1_500L
 
-    fun isAvailable(): Boolean = findService() != null
+    fun isAvailable(): Boolean = service() != null
 
-    /** 执行一条 root 命令；[command] 不能带换行，长度含包装不能超过 220 字节。 */
+    /**
+     * 执行一条 root 命令；[command] 不能带换行，长度含包装不能超过 220 字节。
+     *
+     * 以 `&` 结尾的后台命令不能用 `{ …; } 2>&1; …` 包（花括号组碰到后台任务会直接结束，回显不出返回码，
+     * 2026-11-29 实车：「root 通道发不出命令」就是这个原因）；照 GeekPlay 的写法只在后面接返回码。
+     */
     fun execute(command: String, timeoutMillis: Long = TIMEOUT_MILLIS): Pair<Int?, String> {
         if (command.contains('\n') || command.contains('\r')) return null to ""
-        val wrapped = "{ $command; } 2>&1; rc=\$?; echo $RC_MARKER\$rc"
+        val wrapped = wrap(command)
         if (wrapped.toByteArray(Charsets.UTF_8).size > MAX_COMMAND_BYTES) return null to ""
-        val binder = findService() ?: return null to ""
+        val binder = service() ?: return null to ""
         val output = try {
             transact(binder, wrapped)
         } catch (_: Throwable) {
@@ -39,6 +44,11 @@ object E01RootShell {
         val body = output.substring(0, marker).trim()
         return rc to body
     }
+
+    /** 给命令接上返回码回显；以 `&` 结尾的后台命令只接返回码，不改写命令本身。 */
+    fun wrap(command: String): String =
+        if (command.trimEnd().endsWith('&')) "$command rc=\$?; echo $RC_MARKER\$rc"
+        else "{ $command; } 2>&1; rc=\$?; echo $RC_MARKER\$rc"
 
     /** 解析 `IWifiManager.Stub.TRANSACTION_setWifiApEnabled` 的 Binder 事务码；拿不到返回 null。 */
     fun wifiApTransactionCode(): Int? = try {
@@ -54,10 +64,14 @@ object E01RootShell {
     fun hotspotServiceCall(code: Int, enable: Boolean): Pair<Int?, String> =
         execute("/system/bin/service call wifi $code i32 0 i32 ${if (enable) 1 else 0}")
 
-    private fun findService(): IBinder? = try {
+    /** 厂商 `ExtraUtilsService` 的 binder；拿不到返回 null（别的车机、AVD、单元测试）。USB 口保护（E01UsbProtect）也走它。 */
+    fun service(): IBinder? = service(SERVICE_NAME)
+
+    /** 按 ServiceManager 里的名字拿系统服务的 binder；拿不到返回 null。飞屏要用的 `RpcService` 也从这里拿。 */
+    fun service(name: String): IBinder? = try {
         val serviceManager = Class.forName("android.os.ServiceManager")
         val getService = serviceManager.getMethod("getService", String::class.java)
-        getService.invoke(null, SERVICE_NAME) as? IBinder
+        getService.invoke(null, name) as? IBinder
     } catch (_: Throwable) {
         null
     }

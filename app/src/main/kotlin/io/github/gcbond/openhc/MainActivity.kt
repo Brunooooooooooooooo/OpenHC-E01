@@ -2,12 +2,15 @@ package io.github.gcbond.openhc
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.provider.Settings
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -40,14 +43,22 @@ import io.github.gcbond.openhc.connection.DeviceInfo
 import io.github.gcbond.openhc.connection.Notice
 import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.connection.Step
+import io.github.gcbond.openhc.connection.UsbAttachPrompts
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.identity.IdentityResolution
 import io.github.gcbond.openhc.input.MediaKeys
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.net.VpnConsent
+import io.github.gcbond.openhc.platform.usb.HuaweiPhone
+import io.github.gcbond.openhc.platform.usb.PhoneUsbMode
+import io.github.gcbond.openhc.platform.usb.UsbDescriber
+import io.github.gcbond.openhc.platform.wifi.E01RootShell
 import io.github.gcbond.openhc.projection.ProjectionView
 import io.github.gcbond.openhc.settings.AppSettings
+import io.github.gcbond.openhc.platform.bluetooth.E01BluetoothPower
+import io.github.gcbond.openhc.platform.bluetooth.E01BtBridge
+import io.github.gcbond.openhc.startup.AppExit
 import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.startup.BootStartPolicy
 import io.github.gcbond.openhc.wireless.WirelessController
@@ -114,6 +125,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wirelessStopBtn: Button
     private lateinit var settingsBtn: Button
     private lateinit var settingsBtInfo: TextView
+    private lateinit var daemonBannerText: TextView
+
+    /** 第一次看到蓝牙组件状态是 RUNNING 的时刻（elapsedRealtime）；不是 RUNNING 时为 0。 */
+    private var daemonRunningSince = 0L
+    private var daemonReadyAt = 0L
+    private var daemonBlocked = false
+    private val daemonPoll = object : Runnable {
+        override fun run() {
+            refreshDaemonBanner()
+            window.decorView.postDelayed(this, 500)
+        }
+    }
 
     private var currentScreen = Screen.HOME
     private var projectionWireless = false
@@ -128,6 +151,9 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         settings = AppSettings(this)
         val identity = IdentityLoader.load(this)
+        // 导出的诊断文件里带上诊断页那一份现场报告（系统信息、root、蓝牙组件、连接状态）和 USB 那一节
+        // （USB 在诊断页上不占地方、按按钮才看，导出文件里照带：有线要是又出问题，得有它对照）。
+        io.github.gcbond.openhc.diagnostics.DiagnosticsExport.liveReport = { buildDiagnosticReport(includeUsb = true) }
 
         buildViews(identity)
         observeState()
@@ -141,46 +167,31 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(flipper)
 
-        // HOME screen
-        val homeScroll = ScrollView(this)
-        val homeLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(24), dp(24), dp(24))
-        }
+        // HOME screen。宽屏（E01 是 1920×720、160dpi，1dp = 1px）用顶栏 + 左右两栏，一屏放完不滚动；
+        // 窄屏（手机、竖屏车机）照旧竖着排、可滚动。
+        val wide = isWideScreen()
         val titleText = TextView(this).apply {
             text = getString(R.string.app_name)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 30f else 28f)
             setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(2))
         }
         val taglineText = TextView(this).apply {
             text = getString(R.string.home_tagline)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 15f else 13f)
             setTextColor(0x99FFFFFF.toInt())
-            setPadding(0, 0, 0, dp(24))
-        }
-        if (identity is IdentityLoader.Result.Missing || identity is IdentityLoader.Result.Invalid) {
-            val warn = TextView(this).apply {
-                text = if (identity is IdentityLoader.Result.Missing)
-                    getString(R.string.notice_identity_missing)
-                else
-                    getString(R.string.notice_identity_invalid, (identity as IdentityLoader.Result.Invalid).reason)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTextColor(0xFFFF6B66.toInt())
-                setPadding(0, 0, 0, dp(16))
-            }
-            homeLayout.addView(warn)
+            setPadding(0, 0, 0, if (wide) 0 else dp(24))
         }
         // Wired section
         val wiredTitle = TextView(this).apply {
             text = "有线连接"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 24f else 18f)
             setTextColor(Color.WHITE)
-            setPadding(0, dp(16), 0, dp(8))
+            setPadding(0, dp(8), 0, dp(8))
         }
         wiredStatusText = TextView(this).apply {
             text = getString(R.string.hint_idle)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 20f else 14f)
             setTextColor(0xCCFFFFFF.toInt())
             setPadding(0, 0, 0, dp(8))
         }
@@ -193,48 +204,46 @@ class MainActivity : AppCompatActivity() {
         }
         wiredStartBtn = Button(this).apply {
             text = getString(R.string.action_start)
+            if (wide) textSize = 20f
+            if (wide) minHeight = dp(56)
             setOnClickListener { requestStart(StartKind.START) }
         }
         wiredStopBtn = Button(this).apply {
             text = getString(R.string.action_stop)
             visibility = View.GONE
+            if (wide) textSize = 20f
+            if (wide) minHeight = dp(56)
             setOnClickListener { controller.stop() }
         }
-        homeLayout.addView(titleText)
-        homeLayout.addView(taglineText)
-        homeLayout.addView(wiredTitle)
-        homeLayout.addView(wiredStatusText)
-        homeLayout.addView(wiredPinText)
-        homeLayout.addView(wiredStartBtn)
-        homeLayout.addView(wiredStopBtn)
 
         // Wireless section
         val wirelessTitle = TextView(this).apply {
             text = "无线连接"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 24f else 18f)
             setTextColor(Color.WHITE)
-            setPadding(0, dp(24), 0, dp(8))
+            setPadding(0, dp(8), 0, dp(8))
         }
         wirelessStatusText = TextView(this).apply {
             text = "点「开始」后用车机蓝牙扫码连接。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 20f else 14f)
             setTextColor(0xCCFFFFFF.toInt())
             setPadding(0, 0, 0, dp(4))
         }
         // 蓝牙地址状态行——车友一眼能看到地址有没有找到
         btAddressStatusText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 15f else 12f)
             setTextColor(0x99FFFFFF.toInt())
             setPadding(0, 0, 0, dp(4))
         }
         // 关键步骤记录区——实时积累，出问题截图就能看到全过程
         statusHistoryText = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 15f else 11f)
             setTextColor(0xAAFFD700.toInt())
             typeface = android.graphics.Typeface.MONOSPACE
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setBackgroundColor(0x33FFFFFF)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setBackgroundColor(0x33FFFFFF.toInt())
             text = ""
+            if (wide) movementMethod = android.text.method.ScrollingMovementMethod()
         }
         wirelessPinText = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
@@ -249,35 +258,84 @@ class MainActivity : AppCompatActivity() {
         }
         wirelessStartBtn = Button(this).apply {
             text = getString(R.string.action_start)
+            if (wide) textSize = 20f
+            if (wide) minHeight = dp(56)
             setOnClickListener { wirelessStart.start() }
         }
         wirelessStopBtn = Button(this).apply {
             text = getString(R.string.action_stop)
             visibility = View.GONE
+            if (wide) textSize = 20f
+            if (wide) minHeight = dp(56)
             setOnClickListener { wireless.stop() }
         }
-        homeLayout.addView(wirelessTitle)
-        homeLayout.addView(wirelessStatusText)
-        homeLayout.addView(btAddressStatusText)
-        homeLayout.addView(wirelessPinText)
-        homeLayout.addView(wirelessQrImage)
-        homeLayout.addView(wirelessStartBtn)
-        homeLayout.addView(wirelessStopBtn)
-        homeLayout.addView(statusHistoryText)
 
         // Settings button
         settingsBtn = Button(this).apply {
             text = getString(R.string.action_settings)
+            if (wide) textSize = 18f
             setOnClickListener { showScreen(Screen.SETTINGS) }
         }
         val diagBtn = Button(this).apply {
             text = "诊断"
+            if (wide) textSize = 18f
             setOnClickListener { showDiagnostics() }
         }
-        homeLayout.addView(settingsBtn)
-        homeLayout.addView(diagBtn)
-        homeScroll.addView(homeLayout)
-        flipper.addView(homeScroll, 0)
+        // E01：一打开就要把原车蓝牙进程换成替换版（10～40 秒，期间车机蓝牙断几秒）。顶上一条横幅说清楚在干什么，
+        // 换好之前「开始」先不让点——2026-11-29 实车车友以为软件卡死了。
+        daemonBannerText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 16f else 13f)
+            setTextColor(0xCCFFFFFF.toInt())
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            visibility = View.GONE
+        }
+        if (wide) {
+            buildWideHome(
+                titleText, taglineText, wiredTitle, wirelessTitle, identity,
+                wiredViews = listOf(wiredStatusText, wiredPinText),
+                wirelessViews = listOf(wirelessStatusText, btAddressStatusText, wirelessPinText, wirelessQrImage),
+                settingsButton = settingsBtn, diagButton = diagBtn,
+            )
+        } else {
+            val homeScroll = ScrollView(this)
+            val homeLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(24), dp(24), dp(24), dp(24))
+            }
+            homeLayout.addView(daemonBannerText)
+            homeLayout.addView(exitButtonRow())
+            if (identity is IdentityLoader.Result.Missing || identity is IdentityLoader.Result.Invalid) {
+                val warn = TextView(this).apply {
+                    text = if (identity is IdentityLoader.Result.Missing)
+                        getString(R.string.notice_identity_missing)
+                    else
+                        getString(R.string.notice_identity_invalid, (identity as IdentityLoader.Result.Invalid).reason)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(0xFFFF6B66.toInt())
+                    setPadding(0, 0, 0, dp(16))
+                }
+                homeLayout.addView(warn)
+            }
+            homeLayout.addView(titleText)
+            homeLayout.addView(taglineText)
+            homeLayout.addView(wiredTitle)
+            homeLayout.addView(wiredStatusText)
+            homeLayout.addView(wiredPinText)
+            homeLayout.addView(wiredStartBtn)
+            homeLayout.addView(wiredStopBtn)
+            homeLayout.addView(wirelessTitle)
+            homeLayout.addView(wirelessStatusText)
+            homeLayout.addView(btAddressStatusText)
+            homeLayout.addView(wirelessPinText)
+            homeLayout.addView(wirelessQrImage)
+            homeLayout.addView(wirelessStartBtn)
+            homeLayout.addView(wirelessStopBtn)
+            homeLayout.addView(statusHistoryText)
+            homeLayout.addView(settingsBtn)
+            homeLayout.addView(diagBtn)
+            homeScroll.addView(homeLayout)
+            flipper.addView(homeScroll, 0)
+        }
 
         // PROJECTION screen
         val projLayout = FrameLayout(this).apply {
@@ -305,14 +363,26 @@ class MainActivity : AppCompatActivity() {
         val settingsScroll = ScrollView(this)
         val settingsLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(24), dp(24), dp(24))
+            setPadding(dp(24), dp(16), dp(24), dp(24))
         }
         val settingsTitleView = TextView(this).apply {
             text = getString(R.string.settings_title)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 26f else 22f)
             setTextColor(Color.WHITE)
+        }
+        val settingsBackBtn = Button(this).apply {
+            text = getString(R.string.action_back)
+            if (wide) textSize = 18f
+            setOnClickListener { showScreen(Screen.HOME) }
+        }
+        // 返回放在顶上一行：不用滚到底就能回去。
+        val settingsBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dp(16))
         }
+        settingsBar.addView(settingsTitleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        settingsBar.addView(settingsBackBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         val settingsHint = TextView(this).apply {
             text = getString(R.string.settings_apply_hint)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -367,44 +437,50 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        val backBtn = Button(this).apply {
-            text = getString(R.string.action_back)
-            setOnClickListener { showScreen(Screen.HOME) }
+        if (wide) {
+            fullscreenToggle.textSize = 18f
+            settingsBtInfo.textSize = 17f
+            btInput.textSize = 16f
+            btSave.textSize = 18f
         }
-        settingsLayout.addView(settingsTitleView)
+        settingsLayout.addView(settingsBar)
         settingsLayout.addView(settingsHint)
         settingsLayout.addView(fullscreenToggle)
         settingsLayout.addView(settingsBtInfo)
         settingsLayout.addView(btInput)
         settingsLayout.addView(btSave)
-        settingsLayout.addView(backBtn)
         settingsScroll.addView(settingsLayout)
         flipper.addView(settingsScroll, 2)
 
-        // DIAGNOSTICS screen
-        val diagScroll = ScrollView(this)
-        val diagLayout = LinearLayout(this).apply {
+        // DIAGNOSTICS screen：顶上一行是标题和三个按钮（固定不动），报告在下面的滚动区里——报告再长，按钮也不会被顶出屏幕。
+        val diagRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+        val diagBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         diagTitleView = TextView(this).apply {
             text = "诊断信息"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 24f else 20f)
             setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, dp(12))
         }
         diagTextView = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 15f else 12f)
             setTextColor(0xDDDDDDDD.toInt())
             typeface = android.graphics.Typeface.MONOSPACE
-            text = "点下方按钮生成诊断报告…"
+            setPadding(0, dp(12), 0, dp(12))
+            text = "点「刷新」生成诊断报告…"
         }
         val diagGenBtn = Button(this).apply {
-            text = "生成诊断报告"
-            setOnClickListener { diagTextView.text = buildDiagnosticReport() }
+            text = "刷新"
+            if (wide) textSize = 18f
+            setOnClickListener { refreshDiagnostics() }
         }
         val diagExportBtn = Button(this).apply {
-            text = "导出日志到文件"
+            text = "导出到U盘/文件"
+            if (wide) textSize = 18f
             setOnClickListener {
                 Toast.makeText(this@MainActivity, "正在导出…", Toast.LENGTH_SHORT).show()
                 lifecycleScope.launch {
@@ -419,26 +495,245 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        val diagUsbBtn = Button(this).apply {
+            text = "USB"
+            if (wide) textSize = 18f
+            setOnClickListener { showUsbReport() }
+        }
         val diagBackBtn = Button(this).apply {
             text = getString(R.string.action_back)
+            if (wide) textSize = 18f
             setOnClickListener { showScreen(Screen.HOME) }
         }
-        diagLayout.addView(diagTitleView)
-        diagLayout.addView(diagGenBtn)
-        diagLayout.addView(diagExportBtn)
-        diagLayout.addView(diagTextView)
-        diagLayout.addView(diagBackBtn)
-        diagScroll.addView(diagLayout)
-        flipper.addView(diagScroll, 3)
+        diagBar.addView(diagTitleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagBackBtn)) {
+            b.setPadding(dp(16), 0, dp(16), 0)
+            diagBar.addView(
+                b,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    leftMargin = dp(8)
+                },
+            )
+        }
+        diagRoot.addView(diagBar)
+        val diagScroll = ScrollView(this)
+        diagScroll.addView(diagTextView)
+        diagRoot.addView(diagScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        flipper.addView(diagRoot, 3)
     }
 
-    private lateinit var diagTitleView: TextView
-    private lateinit var diagTextView: TextView
+    /** 宽屏车机（E01 是 1920×720、160dpi）：横向空间大、高度只有 720dp，适合左右排版。 */
+    private fun isWideScreen(): Boolean = resources.configuration.screenWidthDp >= 900
 
-    private fun showDiagnostics() {
+    /**
+     * 宽屏首页，排法照 DiPlay-Geely-E01：顶栏放标题和「设置」「诊断」，下面左栏「有线连接」、右栏「无线连接」，
+     * 一屏放完、不用滚动（竖着排在这一屏上比屏幕还高，「诊断」会被挤到下面看不见）。
+     */
+    private fun buildWideHome(
+        titleText: TextView,
+        taglineText: TextView,
+        wiredTitle: TextView,
+        wirelessTitle: TextView,
+        identity: IdentityLoader.Result,
+        wiredViews: List<View>,
+        wirelessViews: List<View>,
+        settingsButton: Button,
+        diagButton: Button,
+    ) {
+        val pad = dp(28)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(daemonBannerText)
+        val header = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        header.addView(titleText)
+        header.addView(taglineText)
+        if (identity is IdentityLoader.Result.Missing || identity is IdentityLoader.Result.Invalid) {
+            header.addView(
+                TextView(this).apply {
+                    text = if (identity is IdentityLoader.Result.Missing) getString(R.string.notice_identity_missing)
+                    else getString(R.string.notice_identity_invalid, (identity as IdentityLoader.Result.Invalid).reason)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setTextColor(0xFFFF6B66.toInt())
+                },
+            )
+        }
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(pad, dp(8), pad, dp(4))
+        }
+        topBar.addView(header, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        for (b in listOf(settingsButton, diagButton)) {
+            b.minWidth = dp(150)
+            b.setPadding(dp(20), 0, dp(20), 0)
+        }
+        topBar.addView(exitButtonRow())
+        topBar.addView(
+            settingsButton,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(56)).apply { leftMargin = dp(12); rightMargin = dp(12) },
+        )
+        topBar.addView(diagButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(56)))
+        root.addView(topBar)
+
+        val columns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(pad, dp(8), pad, dp(16))
+        }
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        left.addView(wiredTitle)
+        for (v in wiredViews) left.addView(v)
+        left.addView(buttonRow(wiredStartBtn, wiredStopBtn))
+        right.addView(wirelessTitle)
+        for (v in wirelessViews) right.addView(v)
+        right.addView(buttonRow(wirelessStartBtn, wirelessStopBtn))
+        // 状态历史占满右栏剩下的高度，行数多了在自己里面滚动。
+        right.addView(
+            statusHistoryText,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) },
+        )
+        columns.addView(
+            left,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply { rightMargin = dp(32) },
+        )
+        columns.addView(right, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        root.addView(columns, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        flipper.addView(root, 0)
+    }
+
+    /** 「重启」「退出」并排一行（测试用：出了问题不用重启车机）。 */
+    private fun exitButtonRow(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        val height = if (isWideScreen()) dp(56) else LinearLayout.LayoutParams.WRAP_CONTENT
+        val restart = Button(this@MainActivity).apply {
+            text = "重启"
+            if (isWideScreen()) { textSize = 18f; minWidth = dp(110); setPadding(dp(16), 0, dp(16), 0) }
+            setOnClickListener { confirmExit(restart = true) }
+        }
+        val exit = Button(this@MainActivity).apply {
+            text = "退出"
+            if (isWideScreen()) { textSize = 18f; minWidth = dp(110); setPadding(dp(16), 0, dp(16), 0) }
+            setOnClickListener { confirmExit(restart = false) }
+        }
+        addView(restart, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, height))
+        addView(exit, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, height).apply { leftMargin = dp(8) })
+    }
+
+    private fun confirmExit(restart: Boolean) {
+        android.app.AlertDialog.Builder(this)
+            .setTitle(if (restart) "重启应用？" else "退出应用？")
+            .setMessage(
+                if (restart) "马上关掉再打开（约 2 秒）。车机蓝牙不受影响。"
+                else "关掉以后车机蓝牙会在 10 秒内换回原车的，这期间蓝牙电话、音乐会断一下。",
+            )
+            .setPositiveButton(if (restart) "重启" else "退出") { _, _ ->
+                if (restart) AppExit.restart(application as OpenHcApp) else AppExit.exit(application as OpenHcApp)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /**
+     * E01：顶上横幅说蓝牙蓝牙组件换到哪一步了；换好之前「开始」不让点。
+     * 状态文件 5 秒才变一次，这里每 0.5 秒看一眼（只读文件、不发 root 命令）。
+     */
+    /**
+     * 打开车机厂商自己的设置（这台车上只有它能开关蓝牙）。按包名找：带「setting」字样、不是安卓自带的那个；
+     * 有桌面图标就打开它的首页。找不到就打开安卓的蓝牙设置页凑数。
+     */
+    private fun openCarSettings() {
+        val candidates = try {
+            packageManager.getInstalledPackages(0)
+        } catch (e: RuntimeException) {
+            null
+        } ?: return
+        val vendor = candidates.map { it.packageName }.filter { it.contains("setting", ignoreCase = true) && it != "com.android.settings" }
+        for (name in vendor) {
+            val launch = packageManager.getLaunchIntentForPackage(name) ?: continue
+            if (try {
+                    startActivity(launch)
+                    true
+                } catch (e: RuntimeException) {
+                    false
+                }
+            ) {
+                Log.i(TAG, "打开了车机设置 $name")
+                return
+            }
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "打不开设置：${e.javaClass.simpleName}：${e.message}")
+        }
+    }
+
+    private fun refreshDaemonBanner() {
+        val known = E01BtBridge.knownE01()
+        val status = if (known == true) E01BtBridge.status(this) else null
+        val running = known != false && (known == null || status == null || status.startsWith("RUNNING"))
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (running) {
+            if (daemonRunningSince == 0L) daemonRunningSince = now
+        } else {
+            // 刚换好：横幅再停 8 秒报一声「就绪」，然后收起。
+            if (daemonRunningSince != 0L && status != null && status.startsWith("READY")) daemonReadyAt = now
+            daemonRunningSince = 0L
+        }
+        val waited = if (running) (now - daemonRunningSince) / 1000 else 0L
+        val justReady = daemonReadyAt != 0L && now - daemonReadyAt < 8_000 && status != null && status.startsWith("READY")
+        // 换了 90 秒还在 RUNNING 就不再拦着：有线本来不靠它，车友还能用；横幅照旧提醒。
+        val block = running && waited < 90
+        val text = when {
+            known == false -> null
+            known == null -> "正在检查车机…"
+            running && E01BluetoothPower.on() == false ->
+                "在等车机蓝牙：车机侧蓝牙组件要车机蓝牙开着才能就绪（已经 ${waited} 秒）。\n" +
+                    "请在车机的设置里打开蓝牙，开了会自动继续。"
+            running -> "正在替换蓝牙蓝牙组件（车机原装蓝牙组件 → 替换版），已经 ${waited} 秒，通常 10～40 秒。\n" +
+                "这期间车机蓝牙会断几秒再连回，请先别点「开始」。"
+            justReady -> "蓝牙蓝牙组件已换成替换版，可以连了。"
+            status != null && status.startsWith("READY") -> null
+            status != null && status.startsWith("RESTORED") -> "蓝牙蓝牙组件是原车版的，无线连接用不了（点「重启」可以再换一次）。"
+            status != null -> "蓝牙蓝牙组件替换失败：$status\n无线连接用不了；有线不受影响。点「重启」可以再试。"
+            else -> null
+        }
+        if (text == null) {
+            daemonBannerText.visibility = View.GONE
+        } else {
+            daemonBannerText.visibility = View.VISIBLE
+            daemonBannerText.text = text
+            val btOff = running && E01BluetoothPower.on() == false
+            // 车机蓝牙关着时点横幅打开车机自己的设置（安卓自带的设置在这台车上打不开蓝牙）。
+            daemonBannerText.setOnClickListener(null)
+            if (btOff) daemonBannerText.setOnClickListener { openCarSettings() }
+            val ok = status != null && status.startsWith("READY")
+            daemonBannerText.setTextColor(if (running) 0xFFFFD54F.toInt() else if (ok) 0xCCFFFFFF.toInt() else 0xFFFF8A80.toInt())
+            daemonBannerText.setBackgroundColor(if (running) 0x33FFD54F.toInt() else if (ok) 0x22FFFFFF.toInt() else 0x33FF5252.toInt())
+        }
+        if (block != daemonBlocked) {
+            daemonBlocked = block
+            for (b in listOf(wiredStartBtn, wirelessStartBtn)) {
+                b.isEnabled = !block
+                b.alpha = if (block) 0.5f else 1f
+            }
+            if (block) Log.i(TAG, "蓝牙组件还在换，「开始」先不让点（已经 ${waited} 秒）")
+        }
+    }
+
+    /** 「开始」「停止」并排一行：哪个藏着，另一个就占满整行。 */
+    private fun buttonRow(start: Button, stop: Button): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        addView(start, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        addView(
+            stop,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(12) },
+        )
+    }
+
+    /** 刷新诊断报告：在后台生成（要跑一二十条 root 命令、问车机蓝牙服务，在主线程上做会卡住界面）。 */
+    private fun refreshDiagnostics() {
         diagTextView.text = "正在生成诊断报告…"
-        showScreen(Screen.DIAGNOSTICS)
-        // 后台生成报告（读日志文件 + flush 可能耗时）
         lifecycleScope.launch {
             val report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 buildDiagnosticReport()
@@ -447,7 +742,101 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildDiagnosticReport(): String {
+    private lateinit var diagTitleView: TextView
+    private lateinit var diagTextView: TextView
+
+    private fun showDiagnostics() {
+        showScreen(Screen.DIAGNOSTICS)
+        refreshDiagnostics()
+    }
+
+    /**
+     * USB 那一节单独看：2026-11-29 实车有线已经通了，这一节（十来条 root 命令、几十行）不用每次刷新都占在诊断页上，
+     * 改成按「USB」才查、在一个单独的窗口里显示。导出的诊断文件里照带。
+     */
+    private fun showUsbReport() {
+        if (usbDialog?.isShowing == true) return
+        val text = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            text = "正在查 USB…"
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(text) }
+        usbDialog = android.app.AlertDialog.Builder(this)
+            .setTitle("USB")
+            .setView(scroll)
+            .apply {
+                // E01：车机的「USB过电保护」连弹三次后把口屏蔽数据，原车只有重启才能恢复；这里直接给 MCU 发「放开」。
+                if (e01Features()) setNeutralButton("恢复 USB 口") { _, _ -> restoreUsbPorts(text) }
+                // 插 U 盘、插手机就弹「要用 XX 打开吗」：把会抢 USB 设备的应用的入口停掉 / 恢复。
+                if (e01Features()) setNegativeButton("U 盘弹窗") { _, _ -> toggleUsbPrompts(text) }
+            }
+            .setPositiveButton(getString(R.string.action_back), null)
+            .show()
+        lifecycleScope.launch {
+            val report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { usbReport() }
+            if (usbDialog?.isShowing == true) text.text = report
+        }
+    }
+
+    /**
+     * 把被车机过电保护屏蔽的两个 USB 口（usb1、usb2）放开，结果接着写在 USB 窗口里。
+     * 放开的是「口」，插着的集线器要拔掉再插一次车机才会重新认（和原车弹窗点「确定」一样）。
+     */
+    private fun restoreUsbPorts(text: TextView) {
+        lifecycleScope.launch {
+            val before = io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged()
+            val results = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                io.github.gcbond.openhc.platform.usb.E01UsbProtect.enableAllBestEffort()
+            }
+            val clock = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
+            val sb = StringBuilder("\n\n----- 恢复 USB 口（").append(clock).append("） -----\n")
+            sb.appendLine("放开前车主口上认出的设备：${if (before.isEmpty()) "没有" else before.joinToString(" | ")}")
+            for (r in results) sb.appendLine("  ${r.port.name}（${r.port.hubPort}）：${r.detail}")
+            if (results.all { it.success }) {
+                sb.appendLine("  两个口都放开了。把集线器拔掉，等 3 秒再插；车机认出来后这一行下面会出现 1-1.4 或 1-1.5.x。")
+            } else if (results.any { it.success }) {
+                sb.appendLine("  只放开了一部分（见上）。把集线器拔掉，等 3 秒再插，再点「刷新」看。")
+            } else {
+                sb.appendLine("  没放开，只能重启车机。把这段发给开发者。")
+            }
+            Log.i("OpenHC-Main", "恢复 USB 口：${results.joinToString { "${it.port.name}=${it.ok ?: "无应答"}" }}")
+            if (usbDialog?.isShowing == true) text.append(sb)
+            else android.widget.Toast.makeText(this@MainActivity, "恢复 USB 口：${results.joinToString { "${it.port.name} ${if (it.success) "已放开" else "没放开"}" }}", android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /**
+     * 「U 盘弹窗」：列出会抢 USB 设备的应用（插上就弹「要在连接此 USB 设备时打开 XX 吗」），把它们的这个入口停掉；
+     * 已经停了的再点一次恢复。只动那一个入口（root：`pm disable 包名/入口类名`），应用本身照常能用。结果写在 USB 窗口里。
+     */
+    private fun toggleUsbPrompts(text: TextView) {
+        lifecycleScope.launch {
+            val clock = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
+            val sb = StringBuilder("\n\n----- U 盘弹窗（").append(clock).append("） -----\n")
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val entries = UsbAttachPrompts.entries(this@MainActivity)
+                if (entries.isEmpty()) return@withContext sb.append("没有别的应用抢 USB 设备的入口。\n").toString()
+                for (e in entries) {
+                    val (rc, out) = UsbAttachPrompts.setEnabled(e, !e.enabled)
+                    sb.appendLine("  ${e.label}：${if (e.enabled) "停掉" else "恢复"} → ${if (rc == 0) "成功" else "没成（rc=$rc ${out.take(60)}）"}")
+                }
+                sb.append("\n现在：\n")
+                for (e in UsbAttachPrompts.entries(this@MainActivity)) {
+                    sb.appendLine("  ${e.label}：${if (e.enabled) "开着（会弹）" else "已停（不弹）"}")
+                }
+                sb.toString()
+            }
+            if (usbDialog?.isShowing == true) text.append(result)
+        }
+    }
+
+    private var usbDialog: android.app.AlertDialog? = null
+
+    private fun buildDiagnosticReport(includeUsb: Boolean = false): String {
         val sb = StringBuilder()
         val s = controller.state.value
         val w = wireless.state.value
@@ -458,6 +847,7 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("内核: ${System.getProperty("os.version")}")
         sb.appendLine()
         sb.appendLine("═══ 应用信息 ═══")
+        sb.appendLine("E01Link：吉利 E01 车机的 HiCar 投屏接收端，基于开源项目 OpenHC（GGBondLab/OpenHC）改造")
         sb.appendLine("版本: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         sb.appendLine("构建: ${BuildConfig.BUILD_ID}")
         sb.appendLine("连接参数: ${if (IdentityLoader.load(this) is IdentityLoader.Result.Loaded) "已带" else "缺"}")
@@ -468,7 +858,17 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("═══ 蓝牙地址 ═══")
         sb.appendLine("探测结果: ${cachedBtAddress ?: "未找到（需要手填）"}")
         sb.appendLine("手填地址: ${settings.manualBluetoothAddress ?: "无"}")
+        sb.appendLine("原车蓝牙应用报的车机地址: ${io.github.gcbond.openhc.platform.bluetooth.E01BtPhones.localAddress ?: "没问到"}")
         sb.appendLine()
+        sb.appendLine("═══ E01 蓝牙蓝牙组件（DiPlay 路线：进程替换）═══")
+        sb.appendLine(io.github.gcbond.openhc.platform.bluetooth.E01BtBridge.report(this))
+        sb.appendLine("═══ E01 连着车机蓝牙的手机 ═══")
+        sb.appendLine(io.github.gcbond.openhc.platform.bluetooth.E01BtPhones.report(this))
+        sb.appendLine()
+        if (includeUsb) {
+            sb.appendLine("═══ USB（按「USB」按钮才查，这里照带）═══")
+            sb.appendLine(usbReport())
+        }
         sb.appendLine("═══ 有线连接状态 ═══")
         sb.appendLine("阶段: ${s.phase}")
         sb.appendLine("步骤: ${s.step}")
@@ -489,6 +889,153 @@ class MainActivity : AppCompatActivity() {
         return sb.toString()
     }
 
+    /**
+     * USB 现状：车机当不当得了 USB 主机、安卓看到哪些设备（有线投屏认不认得是手机）、内核看到哪些设备、
+     * 哪些进程和 USB 有关、内核 USB 日志的尾巴。手机显示「充电」说明不了有没有数据，要靠这里对照：
+     * 安卓和内核都看到手机 → 问题在识别或权限；只有内核看到 → 被别的进程占着或系统没认；内核都没看到 → 线、口、手机这一侧。
+     * 内核那一半要有 root 通道（E01），别的车机上只有安卓这一半。
+     */
+    private fun usbReport(): String {
+        val sb = StringBuilder()
+        val host = try {
+            packageManager.hasSystemFeature("android.hardware.usb.host")
+        } catch (_: RuntimeException) {
+            false
+        }
+        sb.appendLine("USB 主机模式: ${if (host) "支持" else "不支持"}")
+        val usb = getSystemService(Context.USB_SERVICE) as? UsbManager
+        val devices = try {
+            usb?.deviceList?.values?.toList() ?: emptyList()
+        } catch (_: RuntimeException) {
+            emptyList()
+        }
+        sb.appendLine("安卓看到的 USB 设备: ${if (devices.isEmpty()) "没有" else "${devices.size} 个"}")
+        for (d in devices) {
+            val name = try {
+                listOfNotNull(d.manufacturerName, d.productName).filter { it.isNotBlank() }.joinToString(" ")
+            } catch (_: RuntimeException) {
+                ""
+            }
+            val granted = try {
+                usb?.hasPermission(d) == true
+            } catch (_: RuntimeException) {
+                false
+            }
+            val dsc = try {
+                UsbDescriber.summary(d)
+            } catch (_: RuntimeException) {
+                "读不出描述"
+            }
+            val mode = try {
+                val disk = (0 until d.interfaceCount).any { i -> d.getInterface(i).interfaceClass == 8 }
+                when (UsbDescriber.phoneMode(d)) {
+                    PhoneUsbMode.NOT_A_PHONE ->
+                        if (disk) "大容量存储设备（U 盘），有线投屏不管它"
+                        else "不是华为/荣耀设备（厂商号 %04x），有线投屏不管它".format(java.util.Locale.ROOT, d.vendorId)
+                    PhoneUsbMode.NORMAL -> "华为/荣耀手机，普通状态（可以发 carInfo）"
+                    PhoneUsbMode.UNSUPPORTED ->
+                        "华为/荣耀设备，但产品号 %04x 不认识（这个 USB 模式不支持）".format(java.util.Locale.ROOT, d.productId)
+                    PhoneUsbMode.USB_DEBUGGING -> "华为/荣耀手机，开着 USB 调试（要在手机上关掉）"
+                    PhoneUsbMode.NCM -> "华为/荣耀手机，已经切成 USB 网卡"
+                }
+            } catch (_: RuntimeException) {
+                "认不出"
+            }
+            sb.appendLine("  ${d.deviceName}  $dsc  $name")
+            sb.appendLine("      $mode；本应用${if (granted) "有" else "没有"}它的权限")
+            sb.appendLine("      接口: ${usbInterfaceHint(d)}")
+        }
+        val androidSeesPhone = devices.any { d -> try { HuaweiPhone.isHuaweiVendor(d.vendorId) } catch (_: RuntimeException) { false } }
+        if (!io.github.gcbond.openhc.platform.wifi.E01RootShell.isAvailable()) {
+            sb.appendLine("内核那一半: 没有 root 通道，查不了")
+            return sb.toString()
+        }
+        val config = E01RootShell.execute("getprop sys.usb.config").second.ifEmpty { "?" }
+        val state = E01RootShell.execute("getprop sys.usb.state").second.ifEmpty { "?" }
+        sb.appendLine("系统 USB 配置: config=$config，state=$state")
+        // E01 的过流保护分两层：集线器芯片 0424:4715（1-1）每个口各自报过流（内核 uevent `hub1-1:1.0:over-current`），
+        // 原车 popview 收到后经 ExtraUtilsService 让 MCU 把这个口的数据断掉，同时弹「USB过电保护」；连过 4 次（弹 3 次）
+        // 就一直断着，只有重启才清零。充电芯片的 otg_state 开关只是对照——2026-11-29 实车过流、屏蔽的整个过程它一直是 1。
+        // 过流的时刻在日志里看 E01UsbWatch：2026-11-29 20:11:19 实车插集线器的那一刻，内部设备 1-1.2 跟着掉了
+        //（原因没确认，可能和车主口共用一路供电，MCU 断口时一起掉），重启后才回来。
+        val otgState = E01RootShell.execute("cat /sys/class/switch/otg_state/state")
+        val otgName = E01RootShell.execute("cat /sys/class/switch/otg_state/name").second.trim()
+        sb.appendLine("OTG 供电开关（过流时它会变）: $otgName = ${otgState.second.trim().ifEmpty { if (otgState.first == null) "命令没执行" else "rc=${otgState.first}（没有这个节点）" }}")
+        sb.appendLine("车主口上现在认出的设备（1-1.4 = usb1 直插，1-1.2.x / 1-1.4.x / 1-1.5.x = 口上的集线器）: ${io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged().ifEmpty { listOf("没有") }.joinToString(" | ")}")
+        for (port in io.github.gcbond.openhc.platform.usb.E01UsbProtect.PORTS) {
+            val power = E01RootShell.execute("cat ${io.github.gcbond.openhc.platform.usb.E01UsbProtect.powerNode(port.action)}")
+            val pin = E01RootShell.execute("cat /sys/class/${if (port.action == io.github.gcbond.openhc.platform.usb.E01UsbProtect.ACTION_RESET_OTG) "otg" else "host"}_peripheral/pin_status/status").second.trim()
+            sb.appendLine("${port.name}（${port.hubPort}）供电开关 ${io.github.gcbond.openhc.platform.usb.E01UsbProtect.powerNode(port.action)} = ${power.second.trim().ifEmpty { if (power.first == null) "命令没执行" else "rc=${power.first}（没有这个节点）" }}；插针状态 pin_status = ${pin.ifEmpty { "读不到" }}")
+        }
+        sb.appendLine("车机过电保护: 集线器 1-1 的 4 号口 = usb1，2 号口 = usb2，1 号口 = TBox（不对外）。过流前 3 次弹「USB过电保护」并关掉这个口的供电开关，")
+        sb.appendLine("      点「确定」恢复；第 4 次起只关不弹，计数只在车机重启时清零——所以连弹三次后只供电、不认设备。")
+        sb.appendLine("      被屏蔽了不用重启：拔掉集线器，点本窗口的「恢复 USB 口」，等 3 秒再插。")
+        sb.appendLine("----- 仪表飞屏预检（DiPlay 的 cluster fly 移植过来要用，现在只看不发） -----")
+        sb.append(flyPrecheck())
+        val otgLog = E01RootShell.execute("dmesg | grep -i -e otg -e 'over current' -e overcurrent -e boost -e 'oc '")
+        sb.appendLine("内核 OTG/过流日志（最后 20 行）:")
+        sb.appendLine(
+            if (otgLog.first == null) "  （没查到：${otgLog.second.take(80)}）"
+            else otgLog.second.lines().filter { it.isNotBlank() }.takeLast(20).joinToString("\n").ifEmpty { "  （空）" },
+        )
+        val usbProps = E01RootShell.execute("getprop | grep -i -e usb -e otg")
+        sb.appendLine("和 USB/OTG 有关的系统属性: ${usbProps.second.trim().ifEmpty { "（没有）" }}")
+        val kernel = E01RootShell.execute(
+            "for f in /sys/bus/usb/devices/*; do echo \$f:\$(cat \$f/idVendor 2>/dev/null):\$(cat \$f/idProduct 2>/dev/null) \$(cat \$f/speed)M \$(cat \$f/product 2>/dev/null); done",
+        )
+        sb.appendLine("内核看到的 USB 设备（厂商号:产品号 速度 名字）:")
+        sb.appendLine(kernel.second.ifEmpty { "  （没查到：${if (kernel.first == null) "命令没执行" else "rc=${kernel.first}"}）" })
+        val kernelVendors = E01RootShell.execute("cat /sys/bus/usb/devices/*/idVendor").second
+        val kernelSeesPhone = kernelVendors.lineSequence().any { it.trim().equals("12d1", ignoreCase = true) || it.trim().equals("339b", ignoreCase = true) }
+        sb.appendLine("内核里的 USB 驱动: ${E01RootShell.execute("ls /sys/bus/usb/drivers").second.ifEmpty { "（没查到）" }}")
+        // 车机的 busybox 没有 tail，内核日志整段取回来在这里截尾巴。
+        val dmesg = E01RootShell.execute("dmesg | grep -i -e usb -e musb")
+        sb.appendLine("内核 USB 日志（最后 30 行，看插拔那一刻内核有没有反应）:")
+        sb.appendLine(
+            if (dmesg.first == null) "  （没查到：${dmesg.second.take(80)}）"
+            else dmesg.second.lines().filter { it.isNotBlank() }.takeLast(30).joinToString("\n").ifEmpty { "  （空）" },
+        )
+        sb.appendLine("和 USB 有关的进程:")
+        sb.appendLine(E01RootShell.execute("ps | grep -i -e natp -e mtp -e usb -e xiaoka").second.ifEmpty { "  （没有）" })
+        // 结论：车机到底有没有识别到手机。手机上显示「充电」不代表有数据连接，以这里为准。
+        if (androidSeesPhone) {
+            sb.appendLine("结论: 车机识别到华为/荣耀设备${if (kernelSeesPhone) "" else "（但内核列表里没看到，奇怪）"}，能不能连看上面它的状态。")
+        } else if (kernelSeesPhone) {
+            sb.appendLine("结论: 内核看到手机了，但安卓没把它交给应用（多半被别的进程占着，或安卓的 USB 服务没认）。")
+        } else {
+            sb.appendLine("结论: 车机完全没看到手机。插着手机时还是这句，就和本应用无关了：")
+            sb.appendLine("      ① 手机下拉通知栏 → 「USB 连接方式」选「传输文件」；开发者选项里关掉「USB 调试」；")
+            sb.appendLine("      ② 等 10 秒再点「刷新」；还是不行就换线、换口。内核日志里插拔那一刻有反应才算线通。")
+        }
+        return sb.toString()
+    }
+
+    /** 接口类别翻成人话：有线投屏靠接口类别认手机处于哪种 USB 模式。 */
+    private fun usbInterfaceHint(d: UsbDevice): String {
+        val classes = try {
+            (0 until d.interfaceCount).map { i -> d.getInterface(i).interfaceClass to d.getInterface(i).interfaceSubclass }
+        } catch (_: RuntimeException) {
+            return "读不出"
+        }
+        val hints = LinkedHashSet<String>()
+        for ((c, s) in classes) {
+            when {
+                c == 6 -> hints += "大容量存储（U 盘那种）"
+                c == 2 && s == 13 -> hints += "CDC NCM 控制（USB 网卡）"
+                c == 10 -> hints += "CDC 数据"
+                c == 2 && s == 2 -> hints += "CDC ACM（串口/调制解调器）"
+                c == 0xff -> hints += "厂商自定义（MTP、ADB、HiCar 都走这类）"
+                c == 3 -> hints += "HID"
+                c == 1 -> hints += "音频"
+                c == 8 -> hints += "大容量存储"
+                c == 9 -> hints += "Hub"
+                c == 0xe0 -> hints += "无线"
+                else -> hints += "类 $c/$s"
+            }
+        }
+        return hints.joinToString("、")
+    }
+
     private fun readRecentLogs(maxLines: Int): String {
         return try {
             // 先把内存队列里的日志刷到文件，否则刚发生的连接日志还没写进去。
@@ -499,6 +1046,7 @@ class MainActivity : AppCompatActivity() {
             // E01 适配：过滤掉刷屏的系统日志，只保留有诊断价值的行
             // SurfaceView updateWindow 每秒刷几十条，200 行全被它淹没了
             val spamPatterns = setOf(
+                "ECarXBluetoothAdapter: getDefaultAdapter",
                 "SurfaceView: updateWindow",
                 "Surface: setBuffersDimensions",
                 "Surface: setBuffersGeometry",
@@ -508,8 +1056,6 @@ class MainActivity : AppCompatActivity() {
                 "InputMethodManager",
                 "SettingsInterface: NoSetting",
                 "FeatureProxyBase",
-                "art:",
-                "dalvikvm:",
                 "libEGL",
                 "MALI:",
                 "TypedValue",
@@ -527,6 +1073,13 @@ class MainActivity : AppCompatActivity() {
                 // 过滤刷屏日志
                 for (spam in spamPatterns) {
                     if (line.contains(spam)) return@filter false
+                }
+                // 运行时的刷屏日志（art: / dalvikvm:）只在说了类加载、校验、找不到方法时才留：
+                // 2026-11-29 实车 NoClassDefFoundError 的原因就在这类行里，之前被整段滤掉了。
+                if (line.contains("art:") || line.contains("dalvikvm:")) {
+                    val keep = listOf("esolv", "Reject", "erif", "NoClassDef", "ClassNotFound", "NoSuchMethod", "NoSuchField", "xception", "Failed")
+                    if (keep.none { line.contains(it) }) return@filter false
+                    return@filter true
                 }
                 // 保留蓝牙、WiFi、热点、root 相关
                 if (line.contains("Bluetooth") || line.contains("bluetooth")) return@filter true
@@ -568,6 +1121,10 @@ class MainActivity : AppCompatActivity() {
                         if (!projectionWireless) projectionView.attachDecoder(decoder)
                     }
                 }
+                // 投屏开始 / 结束都重新算一次要不要常亮（见 applyAwake）。
+                launch {
+                    controller.state.collect { applyAwake() }
+                }
                 launch {
                     controller.touchResets.collect { projectionView.resetTouches() }
                 }
@@ -589,6 +1146,9 @@ class MainActivity : AppCompatActivity() {
                     wireless.decoder.collect { decoder ->
                         if (projectionWireless) projectionView.attachDecoder(decoder)
                     }
+                }
+                launch {
+                    wireless.state.collect { applyAwake() }
                 }
                 launch {
                     wireless.touchResets.collect { projectionView.resetTouches() }
@@ -673,7 +1233,7 @@ class MainActivity : AppCompatActivity() {
         }
         wirelessQrImage.apply {
             if (state.qrCode != null && state.phase == WirelessPhase.WAITING_FOR_SCAN) {
-                val bmp = generateQrCode(state.qrCode, dp(240))
+                val bmp = generateQrCode(state.qrCode, dp(if (isWideScreen()) 200 else 240))
                 if (bmp != null) {
                     setImageBitmap(bmp)
                     visibility = View.VISIBLE
@@ -693,16 +1253,17 @@ class MainActivity : AppCompatActivity() {
         if (state.phase != lastWirelessPhase) {
             val time = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
             val msg = when (state.phase) {
-                WirelessPhase.IDLE -> if (state.notice != null) "✗ ${formatWirelessNotice(state.notice).take(60)}" else null
+                WirelessPhase.IDLE -> if (state.notice != null) "✗ ${formatWirelessNotice(state.notice).take(160)}" else null
                 WirelessPhase.PREPARING -> "▶ 准备中…"
                 WirelessPhase.WAITING_FOR_SCAN -> "✓ 二维码已显示（连接码 ${state.pinCode ?: "?"}）"
-                WirelessPhase.CONNECTING -> "▶ 手机已扫码，连接中…"
+                WirelessPhase.CONNECTING -> if (e01Features()) "▶ 车机已拨通手机蓝牙，连接中…" else "▶ 手机已扫码，连接中…"
                 WirelessPhase.PROJECTING -> "✓ 投屏成功！"
                 WirelessPhase.STOPPING -> "▶ 断开中…"
             }
             if (msg != null) {
                 statusHistory.add("[$time] $msg")
-                if (statusHistory.size > 10) statusHistory.removeAt(0)
+                // 宽屏上状态历史占满右栏下半截，多留几条。
+                if (statusHistory.size > (if (isWideScreen()) 24 else 10)) statusHistory.removeAt(0)
                 statusHistoryText.text = statusHistory.joinToString("\n")
             }
             lastWirelessPhase = state.phase
@@ -713,7 +1274,7 @@ class MainActivity : AppCompatActivity() {
         val phaseStr = when (state.phase) {
             Phase.IDLE -> if (state.notice != null) noticeText(state.notice) else getString(R.string.hint_idle)
             Phase.PREPARING -> getString(R.string.hint_preparing)
-            Phase.WAITING_FOR_PHONE -> getString(R.string.hint_waiting_for_phone)
+            Phase.WAITING_FOR_PHONE -> getString(R.string.hint_waiting_for_phone) + e01UsbHint()
             Phase.USB_DEBUGGING_ON -> getString(R.string.hint_usb_debugging)
             Phase.WAITING_USB_PERMISSION -> getString(R.string.hint_usb_permission_phone)
             Phase.CONFIRM_ON_PHONE -> getString(R.string.hint_phone_switch)
@@ -727,6 +1288,45 @@ class MainActivity : AppCompatActivity() {
                 getString(R.string.hint_replug_wait) else getString(R.string.hint_replug_unplug)
         }
         return phaseStr
+    }
+
+    /**
+     * 仪表飞屏（把画面推到仪表）的预检，只读不发。飞屏靠四样东西：`com.neusoft.extraservice` 的三指接收器翻页、
+     * `RpcService` 写 MCU 指令、仪表这一路显示屏、本应用能在副屏上开窗口。嘉际固件里四样都在，本车固件是否一样，
+     * 每次导出带一份，链路通了再动手移植（计划见 docs/CLUSTER-FLY-PORT-PLAN.md）。
+     */
+    private fun flyPrecheck(): String {
+        val sb = StringBuilder()
+        val extras = "com.neusoft.extraservice"
+        val threeFinger = runCatching {
+            packageManager.getReceiverInfo(android.content.ComponentName(extras, "com.neusoft.extraservice.receiver.ThreeFingerReceiver"), 0)
+            "有"
+        }.getOrElse { "没有（${it.javaClass.simpleName}）" }
+        val autonavi = runCatching {
+            packageManager.getReceiverInfo(android.content.ComponentName(extras, "com.neusoft.extraservice.receiver.AutoNaviReceiver"), 0)
+            "有"
+        }.getOrElse { "没有" }
+        sb.appendLine("Extraservice（$extras）: 三指接收器 $threeFinger，导航状态接收器 $autonavi")
+        sb.appendLine("RpcService（写 MCU 1900/1887/1899）: ${if (E01RootShell.service("RpcService") != null) "在" else "拿不到"}")
+        val displays = (getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager)?.displays.orEmpty()
+        sb.appendLine(
+            "显示屏（仪表那一路要是非默认的一块，嘉际上是 1920x720）: " +
+                displays.joinToString(" ") { "${it.displayId}:${it.name.replace(' ', '_')}:${it.width}x${it.height}${if (it.displayId == 0) ":默认" else ""}" }
+                    .ifEmpty { "一块都没列出来" },
+        )
+        return sb.toString()
+    }
+
+    /**
+     * E01 上等手机时内核在车主口上什么都没看到：多半是口被车机的过电保护屏蔽了（连弹三次「USB过电保护」后只供电）。
+     * 2026-11-29 实车就是这样白等了三次。直接在提示里说清楚怎么办，不用重启车机。
+     */
+    private fun e01UsbHint(): String {
+        if (!e01Features()) return ""
+        val tree = io.github.gcbond.openhc.platform.usb.E01UsbWatch.tree ?: return ""
+        if (io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged().isNotEmpty()) return ""
+        return "\n（车机在 USB 口上什么都没认出来。如果刚才连弹过三次「USB过电保护」，这个口已被车机屏蔽数据、只供电：" +
+            "拔掉集线器，点诊断页的「USB」→「恢复 USB 口」，等 3 秒再插。不用重启车机。）"
     }
 
     private fun stepText(step: Step?): String = when (step) {
@@ -756,13 +1356,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun wirelessPhaseText(state: WirelessUiState): String = when (state.phase) {
-        WirelessPhase.IDLE -> if (state.notice != null) formatWirelessNotice(state.notice) else "点「开始」后用车机蓝牙扫码连接。"
-        WirelessPhase.PREPARING -> "正在准备：探测蓝牙地址、开启热点、开蓝牙监听…"
+        // E01 上没有扫码这条路：文案按「车机去拨手机」写，免得让人去扫码。
+        WirelessPhase.IDLE -> if (state.notice != null) {
+            formatWirelessNotice(state.notice)
+        } else if (e01Features()) {
+            "点「开始」后由车机去拨连着车机蓝牙的手机（手机要先和车机配对并连着）。"
+        } else {
+            "点「开始」后用车机蓝牙扫码连接。"
+        }
+        WirelessPhase.PREPARING -> if (e01Features()) {
+            "车机正在拨手机：先等蓝牙蓝牙组件就绪、手机连回车机蓝牙（最多 45 秒）…"
+        } else {
+            "正在准备：探测蓝牙地址、开启热点、开蓝牙监听…"
+        }
         WirelessPhase.WAITING_FOR_SCAN -> "二维码已显示，请用手机扫码连接\n连接码：${state.pinCode ?: "?"}"
-        WirelessPhase.CONNECTING -> "手机已扫码，正在连接…\n${wirelessStepDetail(state.step)}"
+        WirelessPhase.CONNECTING -> (if (e01Features()) "车机已拨通手机蓝牙，正在连接…" else "手机已扫码，正在连接…") +
+            "\n${wirelessStepDetail(state.step)}"
         WirelessPhase.PROJECTING -> "HiCar 投屏中"
         WirelessPhase.STOPPING -> "正在断开…"
     }
+
+    /** 这台车是不是 E01（无线走「车机去拨手机」）：只影响文案；结果查过一次就记住了。 */
+    private fun e01Features(): Boolean = io.github.gcbond.openhc.platform.bluetooth.E01BtBridge.isE01(this)
 
     private fun wirelessStepDetail(step: WirelessStep?): String = when (step) {
         null -> ""
@@ -842,6 +1457,32 @@ class MainActivity : AppCompatActivity() {
                 showScreen(Screen.PROJECTION)
             }
         }
+        applyAwake()
+    }
+
+    /**
+     * E01 适配：屏幕常亮只在「投屏中」或「车主 2 分钟内操作过界面」时；待机页把熄屏交还给车机。
+     * 上游只要界面在前台就常亮（别的车机锁车会强制休屏，无所谓）；2026-11-30 E01 实车：待机页也常亮，
+     * 锁车一个多小时屏幕不灭、蓄电池亏电。熄屏后的收尾见 [CarPowerWatch]。
+     */
+    private var awakeUntil = 0L
+    private val awakeTick = Runnable { applyAwake() }
+
+    private fun applyAwake() {
+        val projecting = (!projectionWireless && controller.state.value.phase == Phase.PROJECTING) ||
+            (projectionWireless && wireless.state.value.phase == WirelessPhase.PROJECTING)
+        val now = android.os.SystemClock.uptimeMillis()
+        val on = projecting || now < awakeUntil
+        if (projectionView.keepScreenOn != on) projectionView.keepScreenOn = on
+        window.decorView.removeCallbacks(awakeTick)
+        if (!projecting && now < awakeUntil) window.decorView.postDelayed(awakeTick, awakeUntil - now)
+    }
+
+    /** 触摸、按键都会走到这里：往后推 2 分钟常亮。 */
+    override fun onUserInteraction() {
+        awakeUntil = android.os.SystemClock.uptimeMillis() + AWAKE_AFTER_TOUCH_MILLIS
+        applyAwake()
+        super.onUserInteraction()
     }
 
     override fun onBackPressed() {
@@ -855,6 +1496,16 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         wireless.onAppForeground()
+        window.decorView.removeCallbacks(daemonPoll)
+        window.decorView.post(daemonPoll)
+        applyAwake()
+        // E01：熄屏时换回原车蓝牙进程了，车主又打开本应用，才重新换上替换版。
+        io.github.gcbond.openhc.startup.CarPowerWatch.resume(application as OpenHcApp)
+    }
+
+    override fun onStop() {
+        window.decorView.removeCallbacks(daemonPoll)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -899,13 +1550,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun askNextPermission() {
         if (pendingStart == null) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !settings.notificationPermissionAsked &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            settings.notificationPermissionAsked = true
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            return
-        }
+        // （安卓 13 起要先申请通知权限，上游在这里做；E01 是安卓 5.1，不用。）
         val audio = AudioPreferences(this)
         if (audio.micEnabled && !audio.micPermissionAsked && !MicPermission.granted(this)) {
             audio.micPermissionAsked = true
@@ -948,5 +1593,8 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val TAG = "OpenHC-App"
+
+        /** 车主操作过界面之后常亮多久（见 [applyAwake]）。 */
+        const val AWAKE_AFTER_TOUCH_MILLIS = 2 * 60_000L
     }
 }

@@ -251,6 +251,9 @@ class MicCapture(
         while (running) {
             val n = rec.read(input, 0, inputFrames)
             if (n < 0) {
+                // close() 先 stop() 再等线程：被 stop 叫醒的 read 回 -3，那不是出错（2026-11-29 实车：上一段的 -3 报到了
+                // 刚开的新一段头上，新一段被当成采集出错关掉了）。
+                if (!running) break
                 readErrors++
                 if (readErrors <= MAX_READ_ERROR_EVENTS) listener.onEvent(Event.ReadFailed(n))
                 if (n == AudioRecord.ERROR_INVALID_OPERATION || n == ERROR_DEAD_OBJECT) break

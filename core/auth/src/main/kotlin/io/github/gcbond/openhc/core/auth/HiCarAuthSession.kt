@@ -27,6 +27,9 @@ import java.security.SecureRandom
  * 握手里的 `usb_connection` 必须和 [HiCarAuthConfig.usbConnection] 一致，否则按
  * [AuthFailure.UnsupportedConnection] 失败。
  *
+ * 手机要免码回连（`has_pin=false`）而本机没有它的信任记录时（E01 适配）：不直接断开，按输码配对应答——有线下发连接码，
+ * 等手机改走输码后重发握手；上游原版是不回应答、直接按 [AuthFailure.NotTrusted] 结束。
+ *
  * 重发的设备握手：手机刚从免码回连改走输码时，会在约 150 ms 内把设备握手连发两遍、中间没有认证数据（2026-11 用户日志）。
  * 认证数据开始交换之前再来的握手，按新的一次重新应答（新建认证器，连接码沿用第一次的），一条连接上最多 [MAX_HANDSHAKES] 次；
  * 认证数据开始交换之后再来、次数超了、或者换了 deviceId，仍按协议错误结束。
@@ -131,16 +134,23 @@ class HiCarAuthSession(
             isFinished = true
             return listOfNotNull(repeat, HiCarAuthAction.Note("手机握手：$flags"), HiCarAuthAction.Failed(AuthFailure.UnsupportedConnection))
         }
-        val pin = if (hasPin) config.pin ?: (generatedPin ?: PinCodes.random(random).also { generatedPin = it }) else null
-        val auth = authenticators.create(AccessoryAuthConfig(config.service, config.selfAuthId, deviceId, pin))
-        val note = HiCarAuthAction.Note("手机握手：$flags；本机有这台手机的配对记录=${auth.peerTrusted}")
-        if (!hasPin && !auth.peerTrusted) {
-            // 手机要求免码回连，但本机没有它的信任记录：不回应答，由上层断开。
-            isFinished = true
-            return listOfNotNull(repeat, note, HiCarAuthAction.Failed(AuthFailure.NotTrusted))
+        // 手机要免码回连、本机却没有它的记录（典型：车机这边重装过应用，手机那边还留着这辆车）：不闷头断开，
+        // 按输码配对应答（有线下发连接码）。手机收到带连接码的应答会改走输码，把设备握手再发一遍（has_pin=true），
+        // 这条连接上的重发握手按新的一次处理（见类注释）。
+        // 2026-11-30 E01 实车：6 次连接手机都发 has_pin=false，原来直接断开，手机一次都没改走输码，车主在手机上也无从重新配对。
+        var pin = if (hasPin) config.pin ?: (generatedPin ?: PinCodes.random(random).also { generatedPin = it }) else null
+        var auth = authenticators.create(AccessoryAuthConfig(config.service, config.selfAuthId, deviceId, pin))
+        val fallbackToPin = !hasPin && !auth.peerTrusted
+        if (fallbackToPin) {
+            pin = config.pin ?: (generatedPin ?: PinCodes.random(random).also { generatedPin = it })
+            auth = authenticators.create(AccessoryAuthConfig(config.service, config.selfAuthId, deviceId, pin))
         }
+        val note = HiCarAuthAction.Note(
+            "手机握手：$flags；本机有这台手机的配对记录=${auth.peerTrusted}" +
+                if (fallbackToPin) "（手机要免码回连，本机没有它的记录：按输码配对应答）" else "",
+        )
         authenticator = auth
-        val authMode = if (hasPin) AuthMode.PIN_PAIRING else AuthMode.TRUSTED_RECONNECT
+        val authMode = if (pin != null) AuthMode.PIN_PAIRING else AuthMode.TRUSTED_RECONNECT
         mode = authMode
         val info = CompactJson.writeStringMap(deviceInfo(phone))
         val response = StringBuilder(envelopeHead(OPER_HANDSHAKE, info))

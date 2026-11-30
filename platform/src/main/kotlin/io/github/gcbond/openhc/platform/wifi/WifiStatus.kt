@@ -55,12 +55,9 @@ object WifiStatus {
     }
 
     private fun locationEnabled(context: Context): Boolean? = try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            (context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager)?.isLocationEnabled
-        } else {
-            @Suppress("DEPRECATION")
-            Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE) != Settings.Secure.LOCATION_MODE_OFF
-        }
+        // LocationManager.isLocationEnabled 是安卓 9.0 起的；E01（安卓 5.1）读设置里的定位模式。
+        @Suppress("DEPRECATION")
+        Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE) != Settings.Secure.LOCATION_MODE_OFF
     } catch (e: Settings.SettingNotFoundException) {
         null
     } catch (e: RuntimeException) {

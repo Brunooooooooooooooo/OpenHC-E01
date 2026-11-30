@@ -32,14 +32,7 @@ internal object SystemBars {
             return
         }
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        // 安卓 9 起：屏幕有挖孔时内容也铺到挖孔两侧的短边上（车机屏一般没有挖孔，这里只是不留黑边）。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val attributes = window.attributes
-            if (attributes.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
-                attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                window.attributes = attributes
-            }
-        }
+        // （安卓 9 起的挖孔屏铺边设置——layoutInDisplayCutoutMode——上游在这里做；E01 是安卓 5.1，没有这个字段，去掉了。）
         WindowCompat.getInsetsController(window, view).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             hide(BARS)
@@ -49,12 +42,5 @@ internal object SystemBars {
     fun show(window: Window, view: View) {
         WindowCompat.getInsetsController(window, view).show(BARS)
         WindowCompat.setDecorFitsSystemWindows(window, true)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val attributes = window.attributes
-            if (attributes.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT) {
-                attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
-                window.attributes = attributes
-            }
-        }
     }
 }

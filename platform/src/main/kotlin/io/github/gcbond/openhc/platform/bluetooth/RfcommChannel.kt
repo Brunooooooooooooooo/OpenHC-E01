@@ -20,7 +20,8 @@ object RfcommChannel {
     fun read(server: BluetoothServerSocket): Int {
         innerPort(server)?.takeIf { isValid(it) }?.let { return it }
         val public = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) server.psm else channelFromText(server.toString())
+            // 安卓 10 起有 getPsm()；E01 是安卓 5.1，只有从 toString 里抠通道号这一条路。
+            channelFromText(server.toString())
         } catch (e: RuntimeException) {
             null
         }

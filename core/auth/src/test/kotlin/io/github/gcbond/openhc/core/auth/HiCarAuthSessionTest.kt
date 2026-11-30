@@ -153,12 +153,20 @@ class HiCarAuthSessionTest {
     }
 
     @Test
-    fun reconnectWithoutTrustIsRefusedWithoutReply() {
+    fun reconnectWithoutTrustIsAnsweredAsPinPairing() {
+        // 2026-11-30 E01 实车：手机那边还留着这辆车、车机这边没记录，手机只发 has_pin=false 且不会自己改走输码。
+        // 现在按输码配对应答：下发连接码，界面显示，等手机重发 has_pin=true 的握手。
         val s = session(InMemoryTrustStore(), "x", pin = null)
         val actions = s.feed(bytes(handshake(false)))
-        assertEquals(emptyList(), actions.sentText())
-        assertIs<AuthFailure.NotTrusted>(actions.filterIsInstance<HiCarAuthAction.Failed>().single().failure)
-        assertTrue(s.isFinished)
+        val answered = assertIs<HiCarAuthAction.HandshakeAnswered>(actions.last())
+        assertEquals(AuthMode.PIN_PAIRING, answered.mode)
+        assertTrue(PinCodes.isValid(answered.pinCode!!))
+        assertTrue(actions.sentText().single().endsWith(",\"usb_connection\":true,\"pin_code\":\"${answered.pinCode}\"}"))
+        assertFalse(s.isFinished)
+        val note = assertIs<HiCarAuthAction.Note>(actions.first()).text
+        assertTrue(note.contains("配对记录=false") && note.contains("按输码配对应答"), note)
+        // 手机改走输码后重发的握手沿用同一个连接码。
+        assertEquals(answered.pinCode, assertIs<HiCarAuthAction.HandshakeAnswered>(s.feed(bytes(handshake(true))).last()).pinCode)
     }
 
     @Test

@@ -31,7 +31,6 @@ internal object DecoderCatalog {
         infos.mapNotNull { info ->
             if (info.isEncoder) return@mapNotNull null
             if (info.supportedTypes.none { it.equals(MIME, ignoreCase = true) }) return@mapNotNull null
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isAlias) return@mapNotNull null
             // 加密内容专用的解码器要配 MediaCrypto，用不上。
             if (info.name.lowercase(Locale.ROOT).endsWith(".secure")) return@mapNotNull null
             val capabilities = try {
@@ -58,15 +57,14 @@ internal object DecoderCatalog {
                 name = entry.info.name,
                 hardware = isHardware(entry.info),
                 sizeSupported = sizeSupported,
-                lowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    entry.capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency),
+                // FEATURE_LowLatency 是安卓 11 起的，E01（安卓 5.1）按没有算。
+                lowLatency = false,
             )
         }
         .sortedWith(compareByDescending<Candidate> { it.sizeSupported }.thenByDescending { it.hardware })
 
-    /** 安卓 10 起系统直接标明是否纯软件实现；更早只能按名字判断（系统自带的软件解码器有固定前缀）。 */
+    /** 安卓 5.1 没有系统标的「纯软件实现」（isSoftwareOnly 是安卓 10 起的），按名字判断（系统自带的软件解码器有固定前缀）。 */
     private fun isHardware(info: MediaCodecInfo): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return !info.isSoftwareOnly
         val name = info.name.lowercase(Locale.ROOT)
         return !(name.startsWith("omx.google.") || name.startsWith("c2.android.") || name.contains(".sw."))
     }

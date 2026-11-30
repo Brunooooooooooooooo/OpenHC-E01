@@ -40,11 +40,10 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val thread = HandlerThread("OpenHC-AudioFocus").also { it.start() }
     private val handler = Handler(thread.looper)
-    private val policy = AudioFocusPolicy(systemDucks = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+    private val policy = AudioFocusPolicy(systemDucks = false)
 
     // 以下只在自己的线程上访问。
     private val listeners = EnumMap<AudioUsage, AudioManager.OnAudioFocusChangeListener>(AudioUsage::class.java)
-    private val requests = EnumMap<AudioUsage, Any>(AudioUsage::class.java)
     private var closed = false
     private var mediaHeld = false
     private val tick = Runnable { step { policy.onTick(now()) } }
@@ -135,19 +134,8 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
             AudioFocusPolicy.Gain.TRANSIENT_MAY_DUCK -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
         }
         val code = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val request = AudioFocusRequest.Builder(androidGain)
-                    .setAudioAttributes(usage.attributes())
-                    .setAcceptsDelayedFocusGain(usage == AudioUsage.MEDIA)
-                    .setWillPauseWhenDucked(false)
-                    .setOnAudioFocusChangeListener(listenerFor(usage), handler)
-                    .build()
-                requests[usage] = request
-                manager.requestAudioFocus(request)
-            } else {
-                @Suppress("DEPRECATION")
-                manager.requestAudioFocus(listenerFor(usage), streamOf(usage), androidGain)
-            }
+            @Suppress("DEPRECATION")
+            manager.requestAudioFocus(listenerFor(usage), streamOf(usage), androidGain)
         } catch (e: RuntimeException) {
             listener.onLog("音频焦点：申请${usage.label}出错（${e.javaClass.simpleName}：${e.message}），按被拒绝处理")
             AudioManager.AUDIOFOCUS_REQUEST_FAILED
@@ -162,12 +150,8 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
     private fun abandon(usage: AudioUsage) {
         val manager = audioManager ?: return
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                (requests.remove(usage) as? AudioFocusRequest)?.let { manager.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                listeners[usage]?.let { manager.abandonAudioFocus(it) }
-            }
+            @Suppress("DEPRECATION")
+            listeners[usage]?.let { manager.abandonAudioFocus(it) }
         } catch (e: RuntimeException) {
             listener.onLog("音频焦点：放弃${usage.label}出错（${e.javaClass.simpleName}：${e.message}）")
         }

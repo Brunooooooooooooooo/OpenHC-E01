@@ -111,12 +111,11 @@ internal object BootStart {
         }
     }
 
-    /** 有悬浮窗权限（安卓 10 起开机时打开界面要它）。 */
-    fun canDrawOverlays(context: Context): Boolean = try {
-        Settings.canDrawOverlays(context)
-    } catch (e: RuntimeException) {
-        false
-    }
+    /**
+     * 有悬浮窗权限（安卓 10 起开机时打开界面要它）。E01 是安卓 5.1：`Settings.canDrawOverlays` 是 6.0 才有的接口，
+     * 而且那时后台打开界面不要权限，一律算有。
+     */
+    fun canDrawOverlays(context: Context): Boolean = true
 
     /** 本应用的悬浮窗权限页。 */
     fun overlaySettingsIntent(context: Context): Intent =
@@ -134,12 +133,8 @@ internal object BootStart {
         val intent = Intent(ACTION_BYD_APP_START_MANAGEMENT)
         val pm = context.packageManager
         val found = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.resolveActivity(intent, 0)
-            }
+            @Suppress("DEPRECATION")
+            pm.resolveActivity(intent, 0)
         } catch (e: RuntimeException) {
             null
         }
@@ -155,12 +150,8 @@ internal object BootStart {
     /** 本次安装或更新的时间（墙上时间，毫秒，安装那一刻记下的，之后不变）；读不到返回 0。 */
     fun installedAtMillis(context: Context): Long = try {
         val pm = context.packageManager
-        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, 0)
-        }
+        @Suppress("DEPRECATION")
+        val info = pm.getPackageInfo(context.packageName, 0)
         info.lastUpdateTime
     } catch (e: PackageManager.NameNotFoundException) {
         0L

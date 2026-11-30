@@ -73,7 +73,8 @@ class ProjectionView @JvmOverloads constructor(
 
     init {
         setBackgroundColor(Color.BLACK)
-        keepScreenOn = true
+        // 这里不设 keepScreenOn：常亮由界面按「投屏中、或车主刚操作过」开关（MainActivity.applyAwake）。
+        // 2026-11-30 E01 实车：待机页也常亮，锁车后车机屏幕不灭、蓄电池亏电。
         addView(surfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) = updateSurface(holder.surface)

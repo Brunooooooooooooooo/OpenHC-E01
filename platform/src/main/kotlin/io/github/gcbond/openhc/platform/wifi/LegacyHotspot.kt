@@ -24,6 +24,8 @@ import java.util.Random
 @SuppressLint("WifiManagerPotentialLeak", "MissingPermission")
 internal class LegacyHotspotController(context: Context, private val wifi: WifiManager?) {
 
+    private val app = context.applicationContext ?: context
+
     class Config(val ssid: String, val passphrase: String, val band: Int)
 
     /** 老系统没有 LocalOnlyHotspotReservation，用这个占位交给 [LocalHotspotOwner] 的流程。 */
@@ -110,6 +112,7 @@ internal class LegacyHotspotController(context: Context, private val wifi: WifiM
                 // 开好后读回车机保存的热点配置，拿 SSID 和口令给二维码用。
                 val saved = readSavedConfig()
                     ?: return StartResult.Failed("热点开起了但读不出车机保存的热点名称和口令")
+                markStartedByUs()
                 return StartResult.Started(saved, viaRoot = false, note = "反射 setWifiApEnabled(null)（车机保存的热点）")
             }
         }
@@ -122,11 +125,21 @@ internal class LegacyHotspotController(context: Context, private val wifi: WifiM
         if (!waitApEnabled(AP_WAIT_MILLIS)) return StartResult.Failed("root 收到了热点指令，但 ${AP_WAIT_MILLIS / 1000} 秒内热点没有起来")
         val saved = readSavedConfig()
             ?: return StartResult.Failed("root 开起了车机保存的热点，但读不出它的名称和口令")
+        markStartedByUs()
         return StartResult.Started(saved, viaRoot = true, note = "root service call（车机保存的热点配置）")
+    }
+
+    /**
+     * 热点是本应用开的这件事记到配置里：它是系统级设置，进程没了（退出、被收掉）不会自己关，
+     * 下次启动或退出前由 [LegacyHotspotCleanup] 看着这个记号关掉。车友自己在车机设置里开的热点不记、不动。
+     */
+    private fun markStartedByUs() {
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ON, true).apply()
     }
 
     /** 关热点。关闭时也顺手把本机自己的热点配置清掉的要求没有：系统保存的配置不动。 */
     fun disable(config: Config?) {
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ON, false).apply()
         if (wifi == null) return
         // 反射关：传当次用的配置；没有就自己生成一个占位（系统只看 enable=false）。
         val wifiConfig = (config ?: ownConfig()).toWifiConfiguration()
@@ -217,16 +230,37 @@ internal class LegacyHotspotController(context: Context, private val wifi: WifiM
         return apEnabled()
     }
 
-    private fun apEnabled(): Boolean = getApState() == AP_STATE_ENABLED
+    fun apEnabled(): Boolean = getApState() == AP_STATE_ENABLED
 
     private companion object {
         const val AP_STATE_ENABLED = 13
         const val AP_POLL_MILLIS = 300L
         const val AP_WAIT_MILLIS = 12_000L
         const val STATION_WAIT_MILLIS = 2_000
+        const val PREFS = "openhc-hotspot"
+        const val KEY_ON = "startedByUs"
+    }
+}
+
+/**
+ * 把本应用上次开的老式热点关掉（退出、重启应用前，和应用每次启动时调）。
+ * 老式热点是系统级设置，进程没了不会自己关，车机 WiFi 也回不来；只关记号说明是本应用开的那个，
+ * 车友自己在车机设置里开的热点不动。返回 true 表示这次真的关了。会在调用线程上阻塞最多一两秒（root 兜底时更久），别在主线程调。
+ */
+object LegacyHotspotCleanup {
+    fun disableIfStartedByUs(context: Context): Boolean {
+        val app = context.applicationContext ?: context
+        val prefs = app.getSharedPreferences("openhc-hotspot", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("startedByUs", false)) return false
+        val wifi = app.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val controller = LegacyHotspotController(app, wifi)
+        val on = controller.apEnabled()
+        if (on) controller.disable(null)
+        prefs.edit().putBoolean("startedByUs", false).apply()
+        return on
     }
 }
 
 /** 安卓版本检查用；放在文件级避免每个调用点都写。 */
 internal val isLegacyHotspotSystem: Boolean
-    get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+    get() = true // 本应用只给 E01（安卓 5.1）：安卓 8.0 起的「本地热点」没有，一律是老式热点。

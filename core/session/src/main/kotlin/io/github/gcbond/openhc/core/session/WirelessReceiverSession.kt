@@ -477,7 +477,7 @@ class WirelessReceiverSession internal constructor(
                     if (reconnect != null) requestAuthChannel(nowMillis, out)
                 }
                 BluetoothOutput.HandshakeTimedOut -> finish(
-                    WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "连上后 ${NearbySession.HANDSHAKE_TIMEOUT_MILLIS / 1000} 秒内握手没完成"),
+                    WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "连上后 ${config.timeouts.bluetoothHandshakeMillis / 1000} 秒内握手没完成"),
                     nowMillis, out,
                 )
                 is BluetoothOutput.SocketRequest -> onSocketRequest(o, nowMillis, out)

@@ -9,33 +9,22 @@ import android.view.View
 /**
  * 读屏幕刷新率，作为向手机声明帧率的依据（怎么换算见 [FrameRatePolicy]）。
  *
- * 读的是屏幕当前显示模式的刷新率（`Display.getMode()`，安卓 6.0 起都有）：安卓 12 起系统可能给单个应用
- * 改写 `Display.getRefreshRate()` 的返回值（按应用限帧），显示模式的值才是屏幕实际的刷新周期。
- * 读不到时退回 `Display.getRefreshRate()`。厂商有可能报错刷新率，真机上要核对一次。
+ * 读的是 `Display.getRefreshRate()`。厂商有可能报错刷新率，真机上要核对一次。
  *
- * E01 适配：安卓 5.1（API 22）没有 `Display.getMode()`，直接走 `getRefreshRate()` 兜底。
+ * 上游还读 `Display.getMode().refreshRate`（安卓 6.0 起，为的是绕开安卓 12 的按应用限帧）；本应用只给 E01（安卓 5.1），那段去掉了。
  */
 object DisplayRefreshRate {
 
     /** [display] 的刷新率（Hz），读不到返回 null。 */
     fun of(display: Display?): Float? {
         if (display == null) return null
-        val fromMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-                display.mode.refreshRate
-            } catch (e: RuntimeException) {
-                Float.NaN
-            }
-        } else {
-            Float.NaN
-        }
-        if (fromMode.isFinite() && fromMode > 0f) return fromMode
-        val legacy = try {
+        // E01 适配：安卓 5.1（API 22）没有 `Display.getMode()`（6.0 起），只有 `getRefreshRate()` 这一条路。
+        val rate = try {
             display.refreshRate
         } catch (e: RuntimeException) {
             Float.NaN
         }
-        return if (legacy.isFinite() && legacy > 0f) legacy else null
+        return if (rate.isFinite() && rate > 0f) rate else null
     }
 
     /** 视图所在屏幕的刷新率；视图还没挂到窗口上时退回默认屏幕。 */

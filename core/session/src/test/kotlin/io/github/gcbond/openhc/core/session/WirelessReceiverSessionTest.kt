@@ -619,7 +619,7 @@ class WirelessReceiverSessionTest {
         d.layers.bluetooth.onTickHandler = { now -> if (now >= 6_000) listOf(BluetoothOutput.HandshakeTimedOut) else emptyList() }
         assertEquals(6_000L, d.session.nextTickAtMillis)
         d.tick(6_000)
-        assertEquals("蓝牙控制通道失败（连上后 5 秒内握手没完成）", d.ended().toString())
+        assertEquals("蓝牙控制通道失败（连上后 10 秒内握手没完成）", d.ended().toString())
     }
 
     @Test

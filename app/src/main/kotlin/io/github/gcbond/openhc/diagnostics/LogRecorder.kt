@@ -185,6 +185,9 @@ internal object LogRecorder {
                     val line = reader.readLine() ?: break
                     if (filterLines && !DiagnosticsReport.fromProcess(line, ownPid)) continue
                     if (DiagnosticsReport.writtenDirectly(line)) continue
+                    // E01：系统组件刷屏的行不记。2026-11-30 实车 8597 行里 6300 行是 SurfaceView / Surface /
+                    // 蓝牙适配器轮询，把有用的行挤出轮转文件。
+                    if (DiagnosticsReport.spam(line)) continue
                     synchronized(fileLock) {
                         writeLine(line)
                         flushQuietly()

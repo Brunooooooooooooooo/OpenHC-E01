@@ -210,7 +210,7 @@ class WirelessSessionTest {
         // TLV1{02} TLV3(64 字符 deviceId，不带结尾 NUL) TLV5{01}，明文。
         val deviceIdText = Vectors.DEVICE_ID_1.toByteArray(Charsets.US_ASCII).toHex()
         assertEquals("818102" + "83c0" + deviceIdText + "858101", payload.toHex())
-        assertEquals(6_000L, s.nextTickAtMillis)
+        assertEquals(3_500L, s.nextTickAtMillis) // E01 适配：发起方 2.5 秒后重发开头两帧
     }
 
     @Test

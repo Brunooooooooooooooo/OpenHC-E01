@@ -65,7 +65,7 @@ class NearbySessionTest {
         // 连接建立：先发明文 connectId，开始 5 秒握手计时。
         val opened = s.start(1_000)
         assertEquals(listOf(Vectors.CONNECT_ID_123456), sends(opened))
-        assertEquals(6_000L, s.nextTickAtMillis)
+        assertEquals(11_000L, s.nextTickAtMillis) // 10 秒握手超时（E01 适配放宽）+1 秒
 
         // 手机首包（版本 5、摘要、加密请求 2、16、18）：先加密发 TLV7，再加密回 TLV2/4/6，握手完成。
         val first = s.feed(hex(Vectors.PHONE_FIRST))
@@ -236,10 +236,10 @@ class NearbySessionTest {
     fun handshakeTimeout() {
         val s = session(FixedSecureRandom(connectIdBytes))
         s.start(1_000)
-        assertEquals(emptyList(), s.onTick(5_999))
-        assertEquals(listOf<NearbyAction>(NearbyEvent.HandshakeTimedOut), s.onTick(6_000))
+        assertEquals(emptyList(), s.onTick(10_999))
+        assertEquals(listOf<NearbyAction>(NearbyEvent.HandshakeTimedOut), s.onTick(11_000))
         assertNull(s.nextTickAtMillis)
-        assertEquals(emptyList(), s.onTick(7_000))
+        assertEquals(emptyList(), s.onTick(12_000))
         // 作废后喂数据一律忽略，也不能再回应答。
         assertEquals(emptyList(), s.feed(hex(Vectors.PHONE_FIRST)))
         val request = NearbyEvent.SocketRequested(4, 6, 19, "hicarAuth".toByteArray(), 1, null)

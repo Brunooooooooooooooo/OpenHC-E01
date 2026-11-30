@@ -86,14 +86,11 @@ class WirelessService : Service() {
         val content = Content.of(controller.state.value, controller.autoRetryPending)
         if (content == lastNotification) return
         lastNotification = content
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        ) {
-            try {
-                NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, build(content))
-            } catch (e: SecurityException) {
-                Log.w(TAG, "更新通知失败：${e.message}")
-            }
+        // （安卓 13 起没有通知权限时通知不显示，上游在这里先查权限；E01 是安卓 5.1，不用查。）
+        try {
+            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, build(content))
+        } catch (e: SecurityException) {
+            Log.w(TAG, "更新通知失败：${e.message}")
         }
     }
 
@@ -130,7 +127,7 @@ class WirelessService : Service() {
             .build()
 
     private fun foregroundType(): Int =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
+        0 // 前台服务类型是安卓 10 起的；E01（安卓 5.1）不指定。
 
     /** 通知的两行文字（字符串资源 id）。 */
     private data class Content(val title: Int, val text: Int) {

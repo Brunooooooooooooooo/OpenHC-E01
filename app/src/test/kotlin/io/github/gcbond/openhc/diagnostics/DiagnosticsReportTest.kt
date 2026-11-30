@@ -15,7 +15,7 @@ class DiagnosticsReportTest {
     @Test
     fun headerListsEveryFactAndSaysWhatIsLeftOut() {
         val header = DiagnosticsReport.header(listOf("OpenHC" to "0.2.0（200，release）", "固件" to ""))
-        assertTrue(header.startsWith("OpenHC 诊断日志\n"))
+        assertTrue(header.startsWith("E01Link 诊断日志（E01Link 基于开源项目 OpenHC 改造）\n"))
         assertTrue("不含连接密钥和 WiFi 密码" in header)
         assertTrue("OpenHC：0.2.0（200，release）\n" in header)
         assertTrue("固件：（空）\n" in header, "空值写明是空的，免得以为漏了")

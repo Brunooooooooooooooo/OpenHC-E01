@@ -12,7 +12,7 @@ internal object DiagnosticsReport {
 
     /** 文件开头：一段说明，再一行一项的摘要（项目：值）。 */
     fun header(facts: List<Pair<String, String>>): String = buildString {
-        append("OpenHC 诊断日志\n")
+        append("E01Link 诊断日志（E01Link 基于开源项目 OpenHC 改造）\n")
         append("只有 OpenHC 自己的运行记录：不含连接密钥和 WiFi 密码，手机、车机的蓝牙和网卡地址只留首尾几位。\n")
         append("报告问题时把整个文件附上即可。\n\n")
         for ((name, value) in facts) append(name).append("：").append(value.ifBlank { "（空）" }).append('\n')
@@ -59,6 +59,34 @@ internal object DiagnosticsReport {
         if (tag != OWN_TAG && !tag.startsWith("$OWN_TAG-")) return false
         return !m.groupValues[2].startsWith("type=1400")
     }
+
+    /**
+     * E01 上系统组件刷屏的行，读 logcat 时不记进文件（2026-11-30 实车：8597 行里 6300 行是这些，把有用的行挤出了轮转文件）：
+     * - 隐藏着的 `SurfaceView` 在 MT6735 上每秒两三次 `updateWindow`，每次跟一条 `Surface::setBuffersDimensions`；
+     * - 任何代码一碰 `BluetoothAdapter`，框架就打 `getDefaultAdapter` / `isEnabled` / `getState` 三条。
+     * 只按「标签 + 开头的字」判断，本应用自己的日志永远不在这里（它们走 [writtenDirectly]）。
+     */
+    fun spam(line: String): Boolean {
+        val m = THREADTIME_TAG.find(line) ?: return false
+        if (m.groupValues[1].startsWith("$OWN_TAG")) return false
+        val text = m.groupValues[2]
+        for (prefix in SPAM_PREFIXES) if (text.startsWith(prefix)) return true
+        return false
+    }
+
+    private val SPAM_PREFIXES = listOf(
+        "updateWindow",
+        "Surface::setBuffers",
+        "Surface::connect",
+        "Surface::disconnect",
+        "getDefaultAdapter",
+        "isEnabled",
+        "getState()",
+        "FeatureProxyBase",
+        "Flushing caches",
+        "[CDS]close",
+        "[CDS]open",
+    )
 
     private fun levelChar(priority: Int): Char = when (priority) {
         2 -> 'V'

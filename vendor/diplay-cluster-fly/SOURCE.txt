@@ -1,0 +1,19 @@
+DiPlay-Geely-E01 飞屏（cluster fly）参考代码快照
+=============================================
+
+来源：https://github.com/MarioZero99/DiPlay-Geely-E01  origin/main
+提交：473fdc8  2026-11-26  "feat: pre-arm cluster fly on stream start"
+许可：GPL-3.0（底层协议基于 shilapi/xcertplay，同样 GPL-3.0）
+本地完整仓库：工作区 _diplay-e01（已快进到同一提交）
+
+本目录内容（只读参考，不参与 OpenHC 构建）：
+- common/   com.shilapi.xcertplay.instrument 全部源码（fly/ 14 个文件 + XingruiInstrumentBridge 等仪表/音乐卡片类）
+            和 ui/ThreeFingerSwipeDetector.kt
+- tests/    上面对应的全部单元测试（ClusterFly*Test、Fly*Test、ThreeFingerSwipeDetectorTest 等）
+- docs/     DiPlay 的仪表/飞屏设计文档（docs/superpowers/... 下的 plan 与 design）
+- integration-c8d76e2..473fdc8.patch
+            11-24～11-26 这批提交对宿主侧的改动：CarPlayHostActivity、CarPlayMediaKeys、
+            HeadUnitMediaButtons、DiPlayApplication、AndroidManifest、mobile/build.gradle.kts、CHANGELOG。
+            这是“怎么接进一个 Activity”的样例。
+
+移植计划见 OpenHC 的 docs/CLUSTER-FLY-PORT-PLAN.md。

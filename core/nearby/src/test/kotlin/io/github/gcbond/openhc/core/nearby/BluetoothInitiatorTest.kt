@@ -184,9 +184,53 @@ class BluetoothInitiatorTest {
     fun handshakeTimesOut() {
         val s = session(FixedSecureRandom(hex("00005ba0"), Vectors.SEED_A))
         s.start(0L)
+        // E01 适配：车机是发起方时开头两帧每 2.5 秒重发（蓝牙组件代拨的链路不知道哪一刻才通），10 秒才超时。
         val due = assertNotNull(s.nextTickAtMillis)
-        assertTrue(s.onTick(due - 1).isEmpty(), "没到点不超时")
-        assertEquals(listOf("HandshakeTimedOut"), s.onTick(due).map { it::class.simpleName })
+        assertEquals(2_500L, due, "第一次是重发时间")
+        assertTrue(s.onTick(due - 1).isEmpty(), "没到点不动")
+        assertEquals(listOf("Send", "Send"), s.onTick(due).map { it::class.simpleName }, "到点重发开头两帧")
+        assertEquals(5_000L, s.nextTickAtMillis)
+        s.onTick(5_000L)
+        s.onTick(7_500L)
+        assertEquals(listOf("HandshakeTimedOut"), s.onTick(10_000L).map { it::class.simpleName }, "10 秒还没握上手就超时")
+    }
+
+    /** E01 蓝牙组件代拨：调用方把时限放宽到 30 秒、一直重发到时限前，中途手机的回音照常能握上手。 */
+    @Test
+    fun longerHandshakeWindowResendsUntilJustBeforeDeadline() {
+        val s = NearbySession(
+            Vectors.HOST_1, Vectors.KEYS_16, Vectors.BT_1, FixedSecureRandom(hex("00005ba0"), Vectors.SEED_A),
+            NearbyLink.BLUETOOTH, initiator = true, handshakeTimeoutMillis = 30_000L, openingMaxResends = 11,
+        )
+        s.start(0L)
+        var now = 0L
+        var resends = 0
+        while (true) {
+            val due = s.nextTickAtMillis ?: break
+            now = due
+            val actions = s.onTick(due)
+            if (actions.singleOrNull() is NearbyEvent.HandshakeTimedOut) break
+            assertEquals(2, actions.size, "每次重发开头两帧")
+            resends++
+        }
+        assertEquals(11, resends)
+        assertEquals(27_500L + 2_500L, now, "最后一遍重发在 27.5 秒，30 秒超时")
+        assertNull(s.nextTickAtMillis)
+
+        // 重发期间手机回了音：握手完成，不再有定时。
+        val late = NearbySession(
+            Vectors.HOST_1, Vectors.KEYS_16, Vectors.BT_1, FixedSecureRandom(hex("00005ba0"), Vectors.SEED_A, Vectors.SEED_B),
+            NearbyLink.BLUETOOTH, initiator = true, handshakeTimeoutMillis = 30_000L, openingMaxResends = 11,
+        )
+        late.start(0L)
+        late.onTick(2_500L)
+        late.onTick(5_000L)
+        assertTrue(late.feed(phoneHandshakeReply(Vectors.SEED_C)).single() is NearbyEvent.HandshakeCompleted)
+        assertNull(late.nextTickAtMillis)
+
+        assertFailsWith<IllegalArgumentException>("时限必须为正") {
+            NearbySession(Vectors.HOST_1, Vectors.KEYS_16, Vectors.BT_1, FixedSecureRandom(), NearbyLink.BLUETOOTH, true, 0L, 1)
+        }
     }
 
     @Test

@@ -48,8 +48,10 @@ object BluetoothAddressProbe {
     /** 调用方按这个顺序试；[resolve] 把它们都跑一遍。 */
     // 照搬 DiPlay-Geely-E01 的两条路（蓝牙已开时可用）+ root 兜底（E01 车机蓝牙组件 模式下标准 API 可能失败）
     private val STEPS = listOf(
+        ::fromBtLocalAddress,
         ::fromAdapter,
         ::fromSecureSettings,
+        ::fromSysClassViaRoot,
         ::fromBtConfigViaRoot,
         ::fromBtConfigConfViaRoot,
         ::fromDumpsysViaRoot,
@@ -68,6 +70,13 @@ object BluetoothAddressProbe {
         }
         Log.w(TAG, "所有路径都拿不到有效蓝牙地址")
         return null
+    }
+
+    // 0. 原车蓝牙应用（E01 的 com.nforetek.bt）报的车机地址：E01BtPhones 绑定它的服务时顺手问的，这里只读缓存，不阻塞。
+    //    比下面按文件猜的可靠：配置文件里第一个地址多半是手机的不是车机的。
+    private fun fromBtLocalAddress(context: Context): Pair<String, String>? {
+        val address = E01BtPhones.localAddress?.let { BluetoothAddressValidation.normalize(it) } ?: return null
+        return "bt-local-address" to address
     }
 
     // 1. 蓝牙服务内部接口（LinkeZhang 实测：某车机只有这条路读到真地址）
@@ -156,7 +165,7 @@ object BluetoothAddressProbe {
     // 3. BluetoothAdapter.getAddress()——安卓 5.1 能读真实地址
     @SuppressLint("HardwareIds")
     private fun fromAdapter(context: Context): Pair<String, String>? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) return null // 6.0 起返回占位
+        // （安卓 6.0 起 getAddress 返回占位，上游在这条路上直接返回 null；E01 是 5.1，照常读。）
         val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
             ?: return null
         // 车机蓝牙组件 栈可能导致 address 抛各种异常，不只 SecurityException

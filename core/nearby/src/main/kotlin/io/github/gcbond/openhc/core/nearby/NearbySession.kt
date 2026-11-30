@@ -54,10 +54,16 @@ class NearbySession(
     private val random: SecureRandom,
     val link: NearbyLink = NearbyLink.USB,
     val initiator: Boolean = link == NearbyLink.WIFI,
+    /** 握手时限（毫秒），默认 [HANDSHAKE_TIMEOUT_MILLIS]。车机主动回连、链路由蓝牙组件代拨时调用方可以放宽。 */
+    private val handshakeTimeoutMillis: Long = HANDSHAKE_TIMEOUT_MILLIS,
+    /** 车机是发起方时开头两帧最多重发几次，默认 [OPENING_MAX_RESENDS]；要在握手时限前一直重发就传足够大的数。 */
+    private val openingMaxResends: Int = OPENING_MAX_RESENDS,
 ) {
     init {
         require(link != NearbyLink.USB || !initiator) { "有线控制通道上车机只当应答方" }
         require(link != NearbyLink.WIFI || initiator) { "WiFi 控制通道上车机总是发起方" }
+        require(handshakeTimeoutMillis > 0) { "握手时限必须为正" }
+        require(openingMaxResends >= 0) { "重发次数不能为负" }
     }
 
     private val identity = NearbyIdentity(host, bluetoothAddress)
@@ -72,6 +78,16 @@ class NearbySession(
     private var closed = false
     private var handshakeComplete = false
     private var deadline: Long? = null
+
+    /**
+     * E01 适配：车机是发起方时，开头两帧（connectId、版本/摘要/加密请求）每 2.5 秒重发一次，直到握手完成。
+     * 这台车的蓝牙通道由车机侧蓝牙组件代拨，应用不知道它哪一刻才真正连上手机（蓝牙组件不回报）；
+     * 2026-11-29 实车拨通后头一帧很可能发在链路起来之前，手机一直没回，5 秒就判超时。
+     */
+    private var openingConnectId: ByteArray? = null
+    private var openingRequest: ByteArray? = null
+    private var resendAt: Long? = null
+    private var resends = 0
 
     /** 本端发出的帧是否加密，由对端的加密开关（tag 5 / 6）决定。 */
     private var encrypted = false
@@ -90,7 +106,7 @@ class NearbySession(
     val deviceId: String get() = identity.deviceIdHex
 
     /** 下次希望 [onTick] 被调用的时间（单调时钟毫秒）；没有待到期的定时时为 null。 */
-    val nextTickAtMillis: Long? get() = deadline
+    val nextTickAtMillis: Long? get() = listOfNotNull(deadline, resendAt).minOrNull()
 
     /**
      * 控制连接建立后立刻调用：发明文的 connectId（tag 15），并开始握手计时。
@@ -101,9 +117,10 @@ class NearbySession(
     fun start(nowMillis: Long): List<NearbyAction> {
         check(!started) { "start 只能调用一次" }
         started = true
-        deadline = nowMillis + HANDSHAKE_TIMEOUT_MILLIS
+        deadline = nowMillis + handshakeTimeoutMillis
         val out = ArrayList<NearbyAction>(2)
         val payload = encodeTlv(ChannelManagement.TAG_CONNECT_ID, ChannelManagement.connectIdValue(nextConnectId()))
+        openingConnectId = payload
         send(ChannelManagement.OUTER_TYPE, payload, out)
         if (initiator) {
             val request = ByteWriter()
@@ -111,6 +128,8 @@ class NearbySession(
                 .tlv(ChannelManagement.TAG_SUMMARY_REQUEST, ownDeviceIdText)
                 .tlv(ChannelManagement.TAG_ENCRYPTION_REQUEST, ENCRYPTION_ON)
                 .toByteArray()
+            openingRequest = request
+            resendAt = nowMillis + OPENING_RESEND_MILLIS
             send(ChannelManagement.OUTER_TYPE, request, out)
         }
         return out
@@ -135,11 +154,27 @@ class NearbySession(
         return out
     }
 
-    /** 到 [nextTickAtMillis] 时调用；握手超时会返回 [NearbyEvent.HandshakeTimedOut]。 */
+    /** 到 [nextTickAtMillis] 时调用；握手里定时重发开头两帧，握手超时会返回 [NearbyEvent.HandshakeTimedOut]。 */
     fun onTick(nowMillis: Long): List<NearbyAction> {
-        val due = deadline ?: return emptyList()
-        if (nowMillis < due) return emptyList()
+        if (closed) return emptyList()
+        val due = deadline
+        val resend = resendAt
+        if (resend != null && nowMillis >= resend) {
+            // 到重发时间：还没握上手就把开头两帧再发一遍（最多 [OPENING_MAX_RESENDS] 次）。
+            if (due != null && nowMillis >= due) {
+                // 已经超时：按超时处理，不再重发。
+            } else {
+                val out = ArrayList<NearbyAction>(2)
+                openingConnectId?.let { send(ChannelManagement.OUTER_TYPE, it, out) }
+                openingRequest?.let { send(ChannelManagement.OUTER_TYPE, it, out) }
+                resends++
+                resendAt = if (resends < openingMaxResends) nowMillis + OPENING_RESEND_MILLIS else null
+                return out
+            }
+        }
+        if (due == null || nowMillis < due) return emptyList()
         deadline = null
+        resendAt = null
         closed = true
         decoder.clear()
         return listOf(NearbyEvent.HandshakeTimedOut)
@@ -304,6 +339,7 @@ class NearbySession(
         if (!handshakeComplete && seen == SEEN_ALL) {
             handshakeComplete = true
             deadline = null
+            resendAt = null
             val summary = peerSummary?.let { ChannelManagement.textOf(it) }
             out.add(NearbyEvent.HandshakeCompleted(peerVersion, summary, encrypted))
         }
@@ -531,8 +567,16 @@ class NearbySession(
         const val BUSINESS_DMSDP = 20
         const val TAG_DMSDP = "DMSDP"
 
-        /** 连接建立后多久内握手必须完成（手机那边同样约 5 秒没回应就断开）。 */
-        const val HANDSHAKE_TIMEOUT_MILLIS = 5_000L
+        /**
+         * 连接建立后多久内握手必须完成的默认值。上游 5 秒（手机那边同样约 5 秒没回应就断开）；
+         * E01 适配：这台车的蓝牙链路由蓝牙组件代拨、什么时候通应用不知道，开头两帧靠重发补，放宽到 10 秒；
+         * 车机主动回连（蓝牙组件代拨）时调用方再按自己的超时配置放宽。
+         */
+        const val HANDSHAKE_TIMEOUT_MILLIS = 10_000L
+
+        /** E01 适配：车机是发起方时开头两帧的重发间隔与默认最多重发次数（见 [start]）。 */
+        const val OPENING_RESEND_MILLIS = 2_500L
+        const val OPENING_MAX_RESENDS = 3
 
         /**
          * 本机 deviceId：SHA-256(UTF-8(大写十六进制(车型编号 3 字节 + 子编号 1 字节 + 蓝牙地址 6 字节)))

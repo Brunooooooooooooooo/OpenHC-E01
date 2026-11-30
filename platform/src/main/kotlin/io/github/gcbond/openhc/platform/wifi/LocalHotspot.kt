@@ -87,10 +87,8 @@ class LocalHotspotOwner private constructor(context: Context) {
     private val watchThread = HandlerThread("OpenHC-HotspotWatch").also { it.start() }
     private val watchHandler = Handler(watchThread.looper)
 
-    /** 安卓 13 起尝试读系统回报的热点实际频率和 BSSID（读不到就推测）；回报在工作线程上交付。 */
-    private val infoWatcher: HotspotInfoWatcher? = wifi
-        ?.takeIf { Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU }
-        ?.let { manager -> HotspotInfoWatcher(manager, { handler.post(it) }) { note(it) } }
+    /** 安卓 13 起才有系统回报热点实际频率和 BSSID 的回调；E01（安卓 5.1）没有，一直是 null。 */
+    private val infoWatcher: HotspotInfoWatcher? = null
 
     // ---------------------------------------------------------------- 以下只在工作线程上访问
 
@@ -324,59 +322,17 @@ class LocalHotspotOwner private constructor(context: Context) {
         HotspotFailure.BUSY -> failure.label
     }
 
-    /** 申请热点。申请前拍网卡快照（认热点网卡用）、记下车机 WiFi 开没开（恢复 WiFi 用）。 */
+    /**
+     * 申请热点。E01（安卓 5.1）没有安卓 8.0 起的「本地热点」，只有老式热点这一条路
+     * （上游按版本分两条，向系统申请本地热点的那条去掉了）。
+     */
     private fun requestNow() {
         lastFailure = null
-        // E01 适配：安卓 8.0 以下没有本地热点，走老式热点（反射 setWifiApEnabled，root 兜底）。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return requestLegacy()
-        val manager = wifi ?: return rejected("拿不到系统的 WiFi 服务")
-        before = snapshot()
-        infoWatcher?.reset()
-        infoWatcher?.register()
-        val stationOn = stationEnabled()
-        if (stationOn) stationNote = true
-        note("向系统申请本地热点（车机 WiFi ${if (stationOn) "开着，当前连接 ${stationFrequency()} MHz" else "关着"}）")
-        // 看门狗在另一条线程上跑：写到哪个日志在这里先取好，调用返回后它不再记、也不再排下一次。
-        val log = currentLog()
-        val returned = AtomicBoolean(false)
-        val calledAt = now()
-        val caller = Thread.currentThread()
-        val watchdog = object : Runnable {
-            override fun run() {
-                if (returned.get()) return
-                log("申请热点的系统调用 ${now() - calledAt} 毫秒还没返回（线程状态 ${caller.state}），卡在：${stackText(caller)}")
-                if (!returned.get()) watchHandler.postDelayed(this, CALL_WATCH_REPEAT_MS)
-            }
-        }
-        watchHandler.postDelayed(watchdog, CALL_WATCH_FIRST_MS)
-        try {
-            // 系统的回话都在工作线程上（给了它这个 Handler）。
-            manager.startLocalOnlyHotspot(
-                object : WifiManager.LocalOnlyHotspotCallback() {
-                    override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation?) = onSystemStarted(reservation)
-
-                    override fun onStopped() = onSystemStopped()
-
-                    override fun onFailed(reason: Int) = onSystemFailed(reason)
-                },
-                handler,
-            )
-            note("系统收下了申请（调用用时 ${now() - calledAt} 毫秒），等系统回话")
-        } catch (e: SecurityException) {
-            rejected("系统不让开热点（${e.message}）：安卓 8～12 要精确位置权限、系统定位开关要打开，安卓 13 起要「附近的 WiFi 设备」权限")
-        } catch (e: IllegalStateException) {
-            // 系统按进程记申请：上一次申请还没了结时再申请会被拒。
-            rejected("系统说本应用上一次开热点的申请还没了结（${e.message}），稍后再试")
-        } catch (e: RuntimeException) {
-            rejected("开热点出错：${e.javaClass.simpleName}：${e.message}")
-        } finally {
-            returned.set(true)
-            watchHandler.removeCallbacks(watchdog)
-        }
+        requestLegacy()
     }
 
     /**
-     * 安卓 8.0 以下（E01）：老式热点。反射 `setWifiApEnabled` 开，被拒时经 ExtraUtilsService root 兜底。
+     * E01：老式热点。反射 `setWifiApEnabled` 开，被拒时经 ExtraUtilsService root 兜底。
      * 工作线程上阻塞最多十几秒（等热点进入 enabled）：期间本线程的其它消息排队等，没有并发申请。
      * 开好后走和系统回调一样的 [onSystemStarted]：下面的等地址、报网络信息流程完全复用。
      */
@@ -468,13 +424,7 @@ class LocalHotspotOwner private constructor(context: Context) {
     }
 
     private fun closeQuietly(held: Any) {
-        // 只有安卓 8.0 起才会拿到系统给的热点。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        try {
-            (held as? WifiManager.LocalOnlyHotspotReservation)?.close()
-        } catch (e: RuntimeException) {
-            // 关不掉也无妨：系统在本进程退出时会收回。
-        }
+        // 只有安卓 8.0 起才会拿到系统给的热点对象；E01 的老式热点在 releaseNow 里显式关，这里没事可做。
     }
 
     /** 还在收尾的连接马上收完（新的连接要开热点了）。 */
@@ -497,67 +447,21 @@ class LocalHotspotOwner private constructor(context: Context) {
     )
 
     private fun readReservation(held: Any): ReservationInfo {
-        // E01 适配：老式热点自己生成的配置，直接读，不走系统反射。
-        (held as? LegacyHotspotController.Reservation)?.let { legacy ->
-            val config = legacy.config
-            return ReservationInfo(
-                ssid = config.ssid,
-                passphrase = config.passphrase,
-                bssid = null,
-                security = if (config.passphrase.isEmpty()) HotspotSecurity.NO_PASSPHRASE else HotspotSecurity.OK,
-                hint = null,
-            )
-        }
-        val unknown = ReservationInfo(null, null, null, HotspotSecurity.UNKNOWN, null)
-        // 只有安卓 8.0 起才会拿到系统给的热点。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return unknown
-        val reservation = held as? WifiManager.LocalOnlyHotspotReservation ?: return unknown
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val config = reservation.softApConfiguration
-            @Suppress("DEPRECATION")
-            val ssid = config.ssid
-            return ReservationInfo(
-                ssid = ssid,
-                passphrase = config.passphrase,
-                bssid = config.bssid?.toString(),
-                security = LocalHotspotRules.securityOf(config.securityType),
-                // 频段、信道没有公开的取值接口，从系统给的文字描述里读（读不出就按推测）。
-                hint = LocalHotspotRules.bandHintFromDescription(config.toString()),
-            )
-        }
-        @Suppress("DEPRECATION")
-        val config = reservation.wifiConfiguration
+        // E01：老式热点自己生成的配置，直接读，不走系统反射。
+        // （上游还按版本读系统给的 WifiConfiguration / SoftApConfiguration，那是安卓 8.0 起的。）
+        val legacy = held as? LegacyHotspotController.Reservation
             ?: return ReservationInfo(null, null, null, HotspotSecurity.UNKNOWN, null)
-        val passphrase = config.preSharedKey
+        val config = legacy.config
         return ReservationInfo(
-            ssid = config.SSID,
-            passphrase = passphrase,
-            bssid = config.BSSID,
-            security = if (passphrase.isNullOrEmpty()) HotspotSecurity.NO_PASSPHRASE else HotspotSecurity.OK,
-            // 老系统的热点配置有频段、信道两个字段（不在公开接口里，读不到就按推测）。
-            hint = LocalHotspotRules.bandHintFromLegacy(intField(config, "apBand"), intField(config, "apChannel")),
+            ssid = config.ssid,
+            passphrase = config.passphrase,
+            bssid = null,
+            security = if (config.passphrase.isEmpty()) HotspotSecurity.NO_PASSPHRASE else HotspotSecurity.OK,
+            hint = null,
         )
     }
 
-    private fun intField(target: Any, name: String): Int? = try {
-        target.javaClass.getField(name).getInt(target)
-    } catch (e: NoSuchFieldException) {
-        null
-    } catch (e: IllegalAccessException) {
-        null
-    } catch (e: RuntimeException) {
-        null
-    }
-
-    private fun reasonText(reason: Int): String = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) "原因 $reason" else when (reason) {
-        WifiManager.LocalOnlyHotspotCallback.ERROR_NO_CHANNEL -> "没有可用的信道"
-        WifiManager.LocalOnlyHotspotCallback.ERROR_GENERIC ->
-            "系统内部错误（刚关掉热点又马上申请、或安卓 8～12 系统定位开关没开时常见）"
-        WifiManager.LocalOnlyHotspotCallback.ERROR_INCOMPATIBLE_MODE ->
-            "系统不让再开一个热点：车机设置里的个人热点可能正开着，或者本应用不在前台"
-        WifiManager.LocalOnlyHotspotCallback.ERROR_TETHERING_DISALLOWED -> "系统策略不允许开热点"
-        else -> "原因 $reason"
-    }
+    private fun reasonText(reason: Int): String = "原因 $reason"
 
     // ---------------------------------------------------------------- 工具
 

@@ -296,13 +296,15 @@ class RealLayersFlowTest {
     }
 
     @Test
-    fun realAuthLayerRefusesReconnectWithoutTrust() {
+    fun realAuthLayerAnswersReconnectWithoutTrustAsPinPairing() {
+        // 2026-11-30 E01 实车：手机要免码回连、本机没有记录时，按输码配对应答（下发连接码），不再直接断开。
         val auth = ProductionLayers(Synthetic.config()).auth()
         val handshake = """{"version":"X","oper_type":1,"data":"{\"deviceId\":\"${"E".repeat(64)}\",\"has_pin\":false,\"usb_connection\":true}"}"""
         val out = auth.feed(handshake.bytes(), 0, handshake.bytes().size)
-        assertTrue(out.none { it is HiCarAuthAction.Send })
-        val failed = out.filterIsInstance<HiCarAuthAction.Failed>().single()
-        assertIs<AuthFailure.NotTrusted>(failed.failure)
+        assertEquals(1, out.filterIsInstance<HiCarAuthAction.Send>().size)
+        val answered = assertIs<HiCarAuthAction.HandshakeAnswered>(out.last())
+        assertEquals(AuthMode.PIN_PAIRING, answered.mode)
+        assertTrue(out.none { it is HiCarAuthAction.Failed })
     }
 
     @Test
@@ -311,11 +313,11 @@ class RealLayersFlowTest {
         val nearby = ProductionLayers(config).nearby()
         val frame = assertIs<NearbyOutput.Send>(nearby.start(0).single()).bytes
         assertEquals(0x7F, frame[0].toInt() and 0xFF)
-        assertEquals(5_000L, nearby.nextTickAtMillis)
+        assertEquals(10_000L, nearby.nextTickAtMillis) // E01 适配：握手超时放宽到 10 秒
         // 不合法的数据只出诊断，不中断。
         val note = assertIs<NearbyOutput.Note>(nearby.feed(byteArrayOf(1, 2, 3), 0, 3).single())
         assertTrue(note.text.startsWith("InputDiscarded"), note.text)
-        assertIs<NearbyOutput.HandshakeTimedOut>(nearby.onTick(5_000).single())
+        assertIs<NearbyOutput.HandshakeTimedOut>(nearby.onTick(10_000).single())
     }
 
     @Test

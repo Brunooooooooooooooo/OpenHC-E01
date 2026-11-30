@@ -87,6 +87,8 @@ internal class ProductionWirelessLayers(
         NearbySession(
             config.identity.host, config.identity.nearbyKeys, config.bluetoothAddress, config.random,
             NearbyLink.BLUETOOTH, initiator,
+            handshakeTimeoutMillis = config.timeouts.bluetoothHandshakeMillis,
+            openingMaxResends = config.timeouts.bluetoothOpeningMaxResends,
         ),
     )
 

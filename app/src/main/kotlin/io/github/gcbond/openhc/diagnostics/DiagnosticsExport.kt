@@ -7,10 +7,12 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.IdentityLoader
 import io.github.gcbond.openhc.connection.DeviceInfo
 import io.github.gcbond.openhc.connection.UsbAutoConnect
+import io.github.gcbond.openhc.platform.bluetooth.E01BtDaemonLog
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.WirelessPreferences
 import io.github.gcbond.openhc.startup.BootStart
@@ -47,36 +49,18 @@ internal object DiagnosticsExport {
         val now = Date()
         val name = DiagnosticsReport.fileName(SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now))
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveToDownloads(app, name, now) else saveToAppFolder(app, name, now)
+            // E01（安卓 5.1）：先找 U 盘，直接写到 U 盘根目录的 OpenHC 文件夹里（车主拔下来插电脑就能发出来）；
+            // 没有能写的 U 盘再存本应用的外部目录。（安卓 10 起写「下载」目录的那条上游路径去掉了。）
+            val usb = UsbDisk.find(app)
+            if (usb != null) saveToFolder(app, usb, name, now) else saveToAppFolder(app, name, now)
         } catch (e: IOException) {
             Result.Failed(describe(e))
         } catch (e: RuntimeException) {
             Result.Failed(describe(e))
+        } catch (e: NoSuchMethodError) {
+            // 车机系统里没有某个新接口：别让整个应用闪退，把是哪个接口告诉车主。
+            Result.Failed("车机系统不支持 ${e.message}")
         }
-    }
-
-    @TargetApi(Build.VERSION_CODES.Q)
-    private fun saveToDownloads(app: Context, name: String, now: Date): Result {
-        val resolver = app.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/${DiagnosticsReport.FOLDER}")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: return Result.Failed("系统不让在「下载」里建文件")
-        try {
-            val out = resolver.openOutputStream(uri) ?: throw IOException("打不开要写的文件")
-            out.use { writeReport(app, it, now) }
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-        } catch (e: IOException) {
-            resolver.delete(uri, null, null)
-            throw e
-        }
-        return Result.Saved("下载/${DiagnosticsReport.FOLDER}/$name")
     }
 
     private fun saveToAppFolder(app: Context, name: String, now: Date): Result {
@@ -85,12 +69,43 @@ internal object DiagnosticsExport {
         if (!dir.isDirectory && !dir.mkdirs()) return Result.Failed("建不了文件夹 ${dir.absolutePath}")
         val file = File(dir, name)
         FileOutputStream(file).use { writeReport(app, it, now) }
-        return Result.Saved(file.absolutePath)
+        val usb = UsbDisk.candidates
+        val hint = if (usb.isEmpty()) "；没找到 U 盘（插上 U 盘再导出会直接存到 U 盘）" else "；U 盘写不进去（试过 ${usb.joinToString("、") { it.name }}）"
+        return Result.Saved(file.absolutePath + hint)
     }
+
+    private fun saveToFolder(app: Context, root: File, name: String, now: Date): Result {
+        val dir = File(root, DiagnosticsReport.FOLDER)
+        if (!dir.isDirectory && !dir.mkdirs()) return Result.Failed("在 U 盘上建不了文件夹 ${dir.absolutePath}")
+        val file = File(dir, name)
+        FileOutputStream(file).use { writeReport(app, it, now) }
+        return Result.Saved("U 盘 ${DiagnosticsReport.FOLDER}/$name")
+    }
+
+    /** 诊断页上那一份现场报告，由界面登记；导出时一并写进去。 */
+    @Volatile
+    var liveReport: ((Context) -> String)? = null
 
     private fun writeReport(app: Context, out: OutputStream, now: Date) {
         val writer = out.bufferedWriter(Charsets.UTF_8)
         writer.write(DiagnosticsReport.header(facts(app, now)))
+        // 诊断页上那一份现场报告（系统信息、root、蓝牙组件、USB、连接状态）：有就一起带上，车主不用再拍屏幕。
+        liveReport?.invoke(app)?.let { report ->
+            writer.write(DiagnosticsReport.section("诊断页现场报告"))
+            for (line in report.lineSequence()) {
+                writer.write(DiagnosticsReport.redact(line))
+                writer.write("\n")
+            }
+        }
+        // E01：车机侧蓝牙组件（标签 车机蓝牙组件）还在系统日志缓冲里的最后几行。连接期间抄过的已经在运行日志里，这里兜个底；
+        // 没有 root 通道（别的车机）就没有这一段。
+        E01BtDaemonLog.tail()?.takeIf { it.isNotEmpty() }?.let { lines ->
+            writer.write(DiagnosticsReport.section("蓝牙蓝牙组件的系统日志（缓冲里剩下的最后 ${lines.size} 行，新的在后）"))
+            for (line in lines) {
+                writer.write(DiagnosticsReport.redact(line))
+                writer.write("\n")
+            }
+        }
         LogRecorder.crashFile()?.let {
             writer.write(DiagnosticsReport.section("上次崩溃的记录"))
             copy(it, writer)
@@ -115,10 +130,16 @@ internal object DiagnosticsExport {
         val sdk = Build.VERSION.SDK_INT
         val wireless = WirelessPreferences(app)
         val metrics = app.resources.displayMetrics
-        val missing = WirelessPermissions.missing(sdk) { app.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        // 车机是安卓 5.1：Context.checkSelfPermission 是 6.0 才有的，2026-11-29 实车点导出直接 NoSuchMethodError 闪退。
+        val missing = WirelessPermissions.missing(sdk) {
+            ContextCompat.checkSelfPermission(app, it) == PackageManager.PERMISSION_GRANTED
+        }
         return listOf(
             "导出时间" to SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(now),
-            "OpenHC" to "${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}，${BuildConfig.BUILD_TYPE}）",
+            "E01Link（基于开源 OpenHC）" to "${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}，${BuildConfig.BUILD_TYPE}）",
+            // 2026-11-30 实车锁车后车机屏幕不灭、蓄电池亏电：导出时记下屏幕和熄屏设置（巡检每 10 分钟也记一行）。
+            "电源状态" to runCatching { io.github.gcbond.openhc.startup.CarPowerWatch.describe(app as io.github.gcbond.openhc.OpenHcApp) }
+                .getOrDefault("读不到"),
             "系统" to "Android ${Build.VERSION.RELEASE}（API $sdk）",
             "车机" to "${Build.MANUFACTURER} / ${Build.BRAND} / ${Build.MODEL}（${Build.DEVICE}，${Build.HARDWARE}）",
             "固件" to Build.DISPLAY,

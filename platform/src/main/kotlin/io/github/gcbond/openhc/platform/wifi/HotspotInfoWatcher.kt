@@ -51,25 +51,12 @@ internal class HotspotInfoWatcher(
         bssid = null
     }
 
-    /** 挂上回调；已经挂上、安卓 13 以前、或者之前挂不上的，不再尝试。 */
+    /**
+     * 挂上回调。这个回调（系统回报热点实际的频率和 BSSID）是安卓 13 起才有的，靠反射挂；
+     * 本应用只给 E01（安卓 5.1），挂不上，热点频率按未知处理。下面挂回调的那段上游代码去掉了。
+     */
     fun register() {
-        if (registered || unavailable || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        try {
-            val type = Class.forName(CALLBACK_CLASS)
-            val method = WifiManager::class.java.getMethod(REGISTER, Executor::class.java, type)
-            val proxy = Proxy.newProxyInstance(type.classLoader, arrayOf(type), Callback())
-            method.invoke(wifi, executor, proxy)
-            callback = proxy
-            callbackClass = type
-            registered = true
-            log("热点信息回调已挂上：系统会回报热点实际的频率和 BSSID")
-        } catch (e: ReflectiveOperationException) {
-            giveUp(e)
-        } catch (e: RuntimeException) {
-            giveUp(e)
-        } catch (e: LinkageError) {
-            giveUp(e)
-        }
+        return
     }
 
     /** 摘掉回调（热点收回时）。下次申请热点前再 [register]。 */

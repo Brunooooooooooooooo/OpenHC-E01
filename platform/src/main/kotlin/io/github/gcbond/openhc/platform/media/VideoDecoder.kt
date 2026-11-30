@@ -296,9 +296,27 @@ class VideoDecoder @JvmOverloads constructor(
     private val thread = HandlerThread("OpenHC-VideoDecoder").also { it.start() }
     private val handler = Handler(thread.looper)
     private val codecCallback = CodecCallback()
-    private val renderListener = MediaCodec.OnFrameRenderedListener { c, _, _ ->
-        if (c === codec && !outputOnPlaceholder) stats.onRendered()
-    }
+    /**
+     * E01 是安卓 5.1：`setCallback(callback, handler)` 是 6.0 才有的（2026-11-29 实车：协商完一开解码器就
+     * `NoSuchMethodError`，画面亮了一下就退）。5.1 只有不带 handler 的 `setCallback`，回调落在解码器自己的线程上，
+     * 所以套一层：每个回调先排到本类的解码线程，再交给 [codecCallback]，上面所有线程约定不变。
+     * （上游在 6.0 起直接用带 handler 的那个；上屏回调统计也是 6.0 起的接口，这里没有。）
+     */
+    private val postedCodecCallback: MediaCodec.Callback =
+        object : MediaCodec.Callback() {
+            private inline fun post(crossinline run: () -> Unit) {
+                handler.post { if (!closed) run() }
+            }
+            override fun onInputBufferAvailable(c: MediaCodec, index: Int) = post { codecCallback.onInputBufferAvailable(c, index) }
+
+            override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) =
+                post { codecCallback.onOutputBufferAvailable(c, index, info) }
+
+            override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) =
+                post { codecCallback.onOutputFormatChanged(c, format) }
+
+            override fun onError(c: MediaCodec, e: MediaCodec.CodecException) = post { codecCallback.onError(c, e) }
+        }
     private val holdTimeout = Runnable { onReplayHoldTimeout() }
     private val vsyncCallback = Choreographer.FrameCallback { frameTimeNanos -> onVsync(frameTimeNanos) }
     private val heldDue = Runnable { onHeldDue() }
@@ -854,13 +872,7 @@ class VideoDecoder @JvmOverloads constructor(
     }
 
     private fun startCodec(c: MediaCodec, format: MediaFormat, surface: Surface, tier: Int): Boolean = try {
-        c.setCallback(codecCallback, handler)
-        try {
-            c.setOnFrameRenderedListener(renderListener, handler)
-        } catch (e: RuntimeException) {
-            // 上屏回调只用于统计，注册不上就不统计上屏帧数，不影响解码。
-            Log.w(TAG, "解码器 ${c.name} 不支持上屏回调：${e.message}")
-        }
+        c.setCallback(postedCodecCallback)
         c.configure(format, surface, null, 0)
         c.start()
         true
@@ -889,10 +901,7 @@ class VideoDecoder @JvmOverloads constructor(
         if (tier <= TIER_STANDARD) {
             format.setInteger(MediaFormat.KEY_PRIORITY, 0) // 0 = 实时
             if (hintFps > 0) format.setInteger(MediaFormat.KEY_OPERATING_RATE, hintFps)
-            // 不支持低延迟模式的解码器碰上这个键可能直接配置失败，所以只给声明支持的。
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && candidate?.lowLatency == true) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
+            // （KEY_LOW_LATENCY 是安卓 11 起的，E01 没有，不给。）
         }
         if (tier <= TIER_FULL) {
             for ((key, value) in vendorKeys) format.setInteger(key, value)
@@ -1046,21 +1055,10 @@ class VideoDecoder @JvmOverloads constructor(
         }
     }
 
+    /** 安卓 5.1 没有 `setOutputSurface`（6.0 起）：换输出只能重建解码器，这里一律返回 false 让调用方去重建。 */
     private fun switchOutputLocked(c: MediaCodec, target: Surface): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            Log.w(TAG, "Android 5.1 不支持 setOutputSurface，解码器将重建")
-            return false
-        }
-        return try {
-            c.setOutputSurface(target)
-            true
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "切换输出 Surface 失败：${e.message}")
-            false
-        } catch (e: NoSuchMethodError) {
-            Log.w(TAG, "setOutputSurface 不存在（API < 23），解码器将重建")
-            false
-        }
+        Log.w(TAG, "安卓 5.1 不支持 setOutputSurface，解码器将重建")
+        return false
     }
 
     private fun releaseQuietly(c: MediaCodec) {

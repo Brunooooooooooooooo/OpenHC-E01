@@ -1,5 +1,6 @@
 package io.github.gcbond.openhc.wireless
 
+import io.github.gcbond.openhc.core.nearby.NearbySession
 import io.github.gcbond.openhc.core.session.WirelessTimeouts
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -102,5 +103,22 @@ class WifiRestorePolicyTest {
         assertEquals(defaults.phoneJoinMillis, hotspot.phoneJoinMillis)
         assertEquals(defaults.authMillis, hotspot.authMillis)
         assertEquals(defaults.authChannelAcceptMillis, hotspot.authChannelAcceptMillis)
+        assertEquals(defaults.bluetoothHandshakeMillis, hotspot.bluetoothHandshakeMillis)
+        assertEquals(defaults.bluetoothOpeningMaxResends, hotspot.bluetoothOpeningMaxResends)
+    }
+
+    @Test
+    fun daemonDialledBluetoothGetsLongerHandshakeAndResendsUntilDeadline() {
+        val 车机蓝牙组件 = WirelessNetworkPlan.timeouts(daemonDial = true)
+        val defaults = WirelessTimeouts()
+        assertEquals(WirelessNetworkPlan.E01BT_BLUETOOTH_HANDSHAKE_MILLIS, goc.bluetoothHandshakeMillis)
+        assertTrue(goc.bluetoothHandshakeMillis > defaults.bluetoothHandshakeMillis)
+        // 最后一遍重发落在时限前 2.5 秒内，之后再没有重发：重发次数 × 间隔 + 间隔 ≤ 时限，且 (次数+1) × 间隔 会超过时限。
+        val interval = NearbySession.OPENING_RESEND_MILLIS
+        assertTrue((goc.bluetoothOpeningMaxResends + 1) * interval <= goc.bluetoothHandshakeMillis)
+        assertTrue((goc.bluetoothOpeningMaxResends + 2) * interval > goc.bluetoothHandshakeMillis)
+        // 热点时限和别的照旧。
+        assertEquals(WirelessNetworkPlan.HOTSPOT_NETWORK_START_MILLIS, goc.networkStartMillis)
+        assertEquals(defaults.phoneJoinMillis, goc.phoneJoinMillis)
     }
 }
