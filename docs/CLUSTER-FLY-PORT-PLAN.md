@@ -1,6 +1,9 @@
 # 仪表飞屏（cluster fly）移植计划
 
-> 状态：**暂缓**。先把 HiCar 链路（配对、画面、声音、无线）调通，再按本计划动手。
+> 状态：**0.2.20 已移植，待实车**（下面的「OpenHC 这边要动的地方」「步骤」是当初的计划，实际做法以 CHANGELOG 0.2.20 为准）。
+> 实际和计划不同的两点：① 新增了纯 Kotlin 模块 `core:instrument`（不只是 `instrument/` 下的安卓代码）；② 画面不照
+> DiPlay「飞屏时才把解码器换到纹理上」——HiCar 没法请求关键帧，E01 上换 Surface 必然重建解码器，所以改成设置开着时
+> 整个会话都走 GL 镜像（`platform/media/ClusterMirror.kt`），飞屏只是多挂一个仪表窗口。
 > 参考代码已整理到 `vendor/diplay-cluster-fly/`（见其中 `SOURCE.txt`），0.2.17 起每次导出的 USB 诊断里带一份「飞屏预检」。
 
 ## 1. DiPlay 的飞屏是什么

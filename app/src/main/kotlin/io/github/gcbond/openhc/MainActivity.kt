@@ -110,7 +110,9 @@ class MainActivity : AppCompatActivity() {
 
     // Views
     private lateinit var flipper: ViewFlipper
-    private lateinit var projectionView: ProjectionView
+
+    /** 投屏视图；仪表飞屏的宿主要把解码器、Surface 接到它上面（[io.github.gcbond.openhc.instrument.ClusterFlyHost]）。 */
+    internal lateinit var projectionView: ProjectionView
     private lateinit var projectionWaitingText: TextView
     private lateinit var wiredStatusText: TextView
     private lateinit var wiredPinText: TextView
@@ -141,6 +143,10 @@ class MainActivity : AppCompatActivity() {
     private var currentScreen = Screen.HOME
     private var projectionWireless = false
 
+    /** 仪表飞屏（默认关）：解码器、手势、仪表窗口都由它管，见 [io.github.gcbond.openhc.instrument.ClusterFlyHost]。 */
+    private lateinit var fly: io.github.gcbond.openhc.instrument.ClusterFlyHost
+    private lateinit var flyButton: Button
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
         MediaKeys.onWindowKey(event) || super.onKeyDown(keyCode, event)
 
@@ -150,6 +156,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = AppSettings(this)
+        fly = io.github.gcbond.openhc.instrument.ClusterFlyHost(this, settings)
         val identity = IdentityLoader.load(this)
         // 导出的诊断文件里带上诊断页那一份现场报告（系统信息、root、蓝牙组件、连接状态）和 USB 那一节
         // （USB 在诊断页上不占地方、按按钮才看，导出文件里照带：有线要是又出问题，得有它对照）。
@@ -345,6 +352,17 @@ class MainActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
             fullScreen = settings.fullScreen
             onInput = { input -> sendProjectionInput(input) }
+            // 三指左滑 / 右滑推到仪表、收回（设置里开着才有）；三指手势过不到应用时还有下面的「仪表」按钮。
+            enableFlyGestures(settings.clusterFly)
+            onFlyGesture = { decision -> fly.onGesture(decision) }
+        }
+        // 投屏页左上角的「仪表」按钮：三指手势靠不住时的保底入口，设置里开着「仪表飞屏」才显示。
+        flyButton = Button(this).apply {
+            text = "▶ 仪表"
+            textSize = 14f
+            alpha = 0.75f
+            setOnClickListener { fly.toggle() }
+            visibility = View.GONE
         }
         projectionWaitingText = TextView(this).apply {
             text = getString(R.string.projection_waiting_frame)
@@ -357,6 +375,9 @@ class MainActivity : AppCompatActivity() {
         projLayout.addView(projectionWaitingText, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ).apply { gravity = Gravity.CENTER })
+        projLayout.addView(flyButton, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.TOP or Gravity.START; topMargin = dp(8); leftMargin = dp(8) })
         flipper.addView(projLayout, 1)
 
         // SETTINGS screen
@@ -395,6 +416,21 @@ class MainActivity : AppCompatActivity() {
                 settings.fullScreen = !settings.fullScreen
                 projectionView.fullScreen = settings.fullScreen
                 this.text = "全屏显示: " + if (settings.fullScreen) "开" else "关"
+            }
+        }
+        // 仪表飞屏：默认关；开着时解码器多走一道 GL 镜像。下次连接生效，所以只存设置、不马上换路。
+        val clusterFlyToggle = Button(this).apply {
+            text = "仪表飞屏（投屏画面推到仪表）: " + if (settings.clusterFly) "开" else "关"
+            setOnClickListener {
+                settings.clusterFly = !settings.clusterFly
+                projectionView.enableFlyGestures(settings.clusterFly)
+                this.text = "仪表飞屏（投屏画面推到仪表）: " + if (settings.clusterFly) "开" else "关"
+                Toast.makeText(
+                    this@MainActivity,
+                    if (settings.clusterFly) "已开：下次连接投屏时，三指左滑或点投屏页左上角的「仪表」推到仪表" else "已关：下次连接生效",
+                    Toast.LENGTH_LONG,
+                ).show()
+                updateFlyButton()
             }
         }
         val manualAddress = settings.manualBluetoothAddress
@@ -439,6 +475,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (wide) {
             fullscreenToggle.textSize = 18f
+            clusterFlyToggle.textSize = 18f
             settingsBtInfo.textSize = 17f
             btInput.textSize = 16f
             btSave.textSize = 18f
@@ -446,6 +483,7 @@ class MainActivity : AppCompatActivity() {
         settingsLayout.addView(settingsBar)
         settingsLayout.addView(settingsHint)
         settingsLayout.addView(fullscreenToggle)
+        settingsLayout.addView(clusterFlyToggle)
         settingsLayout.addView(settingsBtInfo)
         settingsLayout.addView(btInput)
         settingsLayout.addView(btSave)
@@ -516,6 +554,37 @@ class MainActivity : AppCompatActivity() {
             )
         }
         diagRoot.addView(diagBar)
+        // 「仪表」一排：实车验证车机认不认本应用发的指令（普通应用发的三指广播 Extraservice 会不会拒、RpcService 写不写得进去）。
+        // 不经状态机，按一条发一条，结果记在诊断日志里（导出文件里看）。
+        val diagFlyBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        val diagFlyLabel = TextView(this).apply {
+            text = "仪表指令（每次按一条，隔 1 秒）:"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 15f else 12f)
+            setTextColor(0xCCFFFFFF.toInt())
+        }
+        diagFlyBar.addView(diagFlyLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        for ((label, command) in listOf(
+            "导航开" to io.github.gcbond.openhc.core.instrument.FlyCommand.NAV_ON,
+            "导航模式开" to io.github.gcbond.openhc.core.instrument.FlyCommand.NAV_MODE_ON,
+            "在前" to io.github.gcbond.openhc.core.instrument.FlyCommand.NAV_FRONT,
+            "飞到仪表" to io.github.gcbond.openhc.core.instrument.FlyCommand.FLY_LEFT,
+            "飞回中控" to io.github.gcbond.openhc.core.instrument.FlyCommand.FLY_RIGHT,
+            "导航模式关" to io.github.gcbond.openhc.core.instrument.FlyCommand.NAV_MODE_OFF,
+            "导航关" to io.github.gcbond.openhc.core.instrument.FlyCommand.NAV_OFF,
+        )) {
+            val b = Button(this).apply {
+                text = label
+                textSize = if (wide) 14f else 11f
+                setPadding(dp(10), 0, dp(10), 0)
+                setOnClickListener { fly.debug(command) }
+            }
+            diagFlyBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+        }
+        diagRoot.addView(diagFlyBar)
         val diagScroll = ScrollView(this)
         diagScroll.addView(diagTextView)
         diagRoot.addView(diagScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -669,6 +738,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshDaemonBanner() {
+        // 顺带刷「仪表」按钮上的字（飞着的时候写「收回」）；这个轮询本来每 500 毫秒一次。
+        updateFlyButton()
         val known = E01BtBridge.knownE01()
         val status = if (known == true) E01BtBridge.status(this) else null
         val running = known != false && (known == null || status == null || status.startsWith("RUNNING"))
@@ -883,6 +954,9 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("步骤: ${w.step}")
         sb.appendLine("二维码: ${if (w.qrCode != null) "已显示" else "无"}")
         sb.appendLine("通知: ${w.notice}")
+        sb.appendLine()
+        sb.appendLine("═══ 仪表飞屏 ═══")
+        sb.appendLine(fly.describe())
         sb.appendLine()
         sb.appendLine("═══ 最近日志（过滤后最多500行）═══")
         sb.appendLine(readRecentLogs(500))
@@ -1118,7 +1192,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 launch {
                     controller.decoder.collect { decoder ->
-                        if (!projectionWireless) projectionView.attachDecoder(decoder)
+                        if (!projectionWireless) fly.attachDecoder(decoder)
                     }
                 }
                 // 投屏开始 / 结束都重新算一次要不要常亮（见 applyAwake）。
@@ -1133,18 +1207,18 @@ class MainActivity : AppCompatActivity() {
                         updateWirelessState(wState)
                         if (wState.phase == WirelessPhase.PROJECTING) {
                             projectionWireless = true
-                            projectionView.attachDecoder(wireless.decoder.value)
+                            fly.attachDecoder(wireless.decoder.value)
                             if (currentScreen != Screen.PROJECTION) showScreen(Screen.PROJECTION)
                         } else if (projectionWireless && wState.phase != WirelessPhase.PROJECTING) {
                             projectionWireless = false
-                            projectionView.attachDecoder(null)
+                            fly.attachDecoder(null)
                             showScreen(Screen.HOME)
                         }
                     }
                 }
                 launch {
                     wireless.decoder.collect { decoder ->
-                        if (projectionWireless) projectionView.attachDecoder(decoder)
+                        if (projectionWireless) fly.attachDecoder(decoder)
                     }
                 }
                 launch {
@@ -1185,6 +1259,7 @@ class MainActivity : AppCompatActivity() {
         projectionWaitingText.visibility = if (state.phase == Phase.PROJECTING && !state.firstFrame) View.VISIBLE else View.GONE
         if (state.phase == Phase.PROJECTING && state.videoWidth > 0) {
             projectionView.setVideoSize(state.videoWidth, state.videoHeight)
+            fly.setVideoSize(state.videoWidth, state.videoHeight)
         }
     }
 
@@ -1247,6 +1322,7 @@ class MainActivity : AppCompatActivity() {
         wirelessStopBtn.visibility = if (active) View.VISIBLE else View.GONE
         if (state.phase == WirelessPhase.PROJECTING && state.projection.videoWidth > 0) {
             projectionView.setVideoSize(state.projection.videoWidth, state.projection.videoHeight)
+            fly.setVideoSize(state.projection.videoWidth, state.projection.videoHeight)
         }
 
         // 关键步骤记录：状态变化时追加一行
@@ -1291,30 +1367,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 仪表飞屏（把画面推到仪表）的预检，只读不发。飞屏靠四样东西：`com.neusoft.extraservice` 的三指接收器翻页、
-     * `RpcService` 写 MCU 指令、仪表这一路显示屏、本应用能在副屏上开窗口。嘉际固件里四样都在，本车固件是否一样，
-     * 每次导出带一份，链路通了再动手移植（计划见 docs/CLUSTER-FLY-PORT-PLAN.md）。
+     * 仪表飞屏的预检和现状，只读不发：飞屏靠四样东西——`com.neusoft.extraservice` 的三指接收器翻页、`RpcService` 写 MCU 指令、
+     * 仪表这一路显示屏、本应用能在副屏上开窗口。嘉际固件里四样都在，本车固件是否一样，每次导出带一份
+     * （实现在 [io.github.gcbond.openhc.instrument.ClusterFlyHost.describe]，计划见 docs/CLUSTER-FLY-PORT-PLAN.md）。
      */
-    private fun flyPrecheck(): String {
-        val sb = StringBuilder()
-        val extras = "com.neusoft.extraservice"
-        val threeFinger = runCatching {
-            packageManager.getReceiverInfo(android.content.ComponentName(extras, "com.neusoft.extraservice.receiver.ThreeFingerReceiver"), 0)
-            "有"
-        }.getOrElse { "没有（${it.javaClass.simpleName}）" }
-        val autonavi = runCatching {
-            packageManager.getReceiverInfo(android.content.ComponentName(extras, "com.neusoft.extraservice.receiver.AutoNaviReceiver"), 0)
-            "有"
-        }.getOrElse { "没有" }
-        sb.appendLine("Extraservice（$extras）: 三指接收器 $threeFinger，导航状态接收器 $autonavi")
-        sb.appendLine("RpcService（写 MCU 1900/1887/1899）: ${if (E01RootShell.service("RpcService") != null) "在" else "拿不到"}")
-        val displays = (getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager)?.displays.orEmpty()
-        sb.appendLine(
-            "显示屏（仪表那一路要是非默认的一块，嘉际上是 1920x720）: " +
-                displays.joinToString(" ") { "${it.displayId}:${it.name.replace(' ', '_')}:${it.width}x${it.height}${if (it.displayId == 0) ":默认" else ""}" }
-                    .ifEmpty { "一块都没列出来" },
-        )
-        return sb.toString()
+    private fun flyPrecheck(): String = fly.describe()
+
+    /** 投屏页左上角「仪表」按钮：设置开着、正在投屏页才显示；飞着的时候写「收回」。 */
+    private fun updateFlyButton() {
+        if (!::flyButton.isInitialized) return
+        val show = settings.clusterFly && currentScreen == Screen.PROJECTION
+        flyButton.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) flyButton.text = if (fly.busy) "◀ 收回" else "▶ 仪表"
     }
 
     /**
@@ -1447,6 +1511,7 @@ class MainActivity : AppCompatActivity() {
         // （MT6735 上 SurfaceView 在 mHaveFrame=false 时会死循环 updateWindow，
         //   导致 GPU 占满 + GC 频繁 + 内存压力。必须在非投屏页把它藏住。）
         projectionView.visibility = if (screen == Screen.PROJECTION) View.VISIBLE else View.GONE
+        updateFlyButton()
         // Return from projection/settings to home: re-attach decoder if still projecting
         if (screen == Screen.HOME) {
             val state = controller.state.value
@@ -1506,6 +1571,12 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         window.decorView.removeCallbacks(daemonPoll)
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        // 仪表上还飞着：窗口没了，把仪表收回来（关闭序列照发完，连接本身归服务管，这里不动）。
+        fly.close()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {

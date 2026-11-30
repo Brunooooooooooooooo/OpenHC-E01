@@ -49,6 +49,14 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFICATION_ASKED, false)
         set(value) = prefs.edit { putBoolean(KEY_NOTIFICATION_ASKED, value) }
 
+    /**
+     * 「仪表飞屏」：投屏画面可以推到车机的仪表上（三指左滑 / 投屏页的「仪表」按钮），默认关。
+     * 开着时解码器多走一道 GL 镜像，车机弱一点时可能掉帧，所以只给需要的人开。下次连接生效。
+     */
+    var clusterFly: Boolean
+        get() = prefs.getBoolean(KEY_CLUSTER_FLY, false)
+        set(value) = prefs.edit { putBoolean(KEY_CLUSTER_FLY, value) }
+
     private companion object {
         const val FILE = "openhc-settings"
         const val KEY_FPS = "fps"
@@ -57,5 +65,6 @@ class AppSettings(context: Context) {
         const val KEY_USB_ATTACH_ACCEPTED = "usb_attach_accepted"
         const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
         const val KEY_FULL_SCREEN = "full_screen"
+        const val KEY_CLUSTER_FLY = "cluster_fly"
     }
 }

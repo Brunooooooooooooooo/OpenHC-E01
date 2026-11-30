@@ -14,6 +14,8 @@ import android.view.SurfaceView
 import android.view.Window
 import android.widget.FrameLayout
 import io.github.gcbond.openhc.core.hisight.HiSightInput
+import io.github.gcbond.openhc.core.instrument.ThreeFingerSwipeDetector
+import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.DisplayRefreshRate
 import io.github.gcbond.openhc.platform.media.TouchMapper
 import io.github.gcbond.openhc.platform.media.VideoDecoder
@@ -126,6 +128,8 @@ class ProjectionView @JvmOverloads constructor(
      */
     fun resetTouches() {
         touchMapper.reset()
+        flyDetector?.reset()
+        maxPointersLogged = 0
     }
 
     /** 失焦、离开窗口：手机上按着的一组按上次的位置抬起，免得手机那边一直按着。 */
@@ -153,7 +157,7 @@ class ProjectionView @JvmOverloads constructor(
     // 触摸原样转给手机，本地没有点击动作，无障碍的 performClick 没有意义。
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        deliver(touchMapper.onMotionEvent(event))
+        if (flyDetector != null) onTouchWithFly(event) else deliver(touchMapper.onMotionEvent(event))
         return true
     }
 
@@ -183,6 +187,65 @@ class ProjectionView @JvmOverloads constructor(
         if (newSurface === surface) return
         surface = newSurface
         surfaceListener?.onSurfaceChanged(newSurface)
+    }
+
+    // ---------------------------------------------------------------- 三指手势（仪表飞屏）
+
+    /** 三指手势识别器；设置里打开「仪表飞屏」后才有，见 [enableFlyGestures]。 */
+    private var flyDetector: ThreeFingerSwipeDetector? = null
+
+    /** 三指左滑 / 右滑（界面线程）。 */
+    var onFlyGesture: ((ThreeFingerSwipeDetector.Decision) -> Unit)? = null
+
+    /**
+     * 三指手势（DiPlay-Geely-E01 的识别器，GPL-3.0 / AGPL-3.0，参数照它：72dp、方向比 1.15、350 毫秒内到齐）：
+     * 左滑飞到仪表、右滑收回。三指一落就接管这一串触摸（先给手机发取消），到全部抬起为止，不再转发给手机。
+     * 鸿蒙自己可能把三指手势吃掉（截屏、分屏），到不了 HiCar 应用；所以另记一行「几根手指」进日志，实车一看便知。
+     */
+    fun enableFlyGestures(enabled: Boolean) {
+        if (!enabled) {
+            flyDetector = null
+            return
+        }
+        val density = resources.displayMetrics.density
+        flyDetector = ThreeFingerSwipeDetector(
+            distance = FLY_SWIPE_DISTANCE_DP * density,
+            directionRatio = FLY_SWIPE_DIRECTION_RATIO,
+            armWindowMillis = FLY_ARM_WINDOW_MILLIS,
+        )
+    }
+
+    /** 这一串触摸里最多到过几根手指（只记到 3 根为止，够判断三指手势过不过得来）。 */
+    private var maxPointersLogged = 0
+
+    private fun onTouchWithFly(event: MotionEvent) {
+        val decision = flyDetector?.onTouch(
+            phase = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> ThreeFingerSwipeDetector.Phase.DOWN
+                MotionEvent.ACTION_MOVE -> ThreeFingerSwipeDetector.Phase.MOVE
+                MotionEvent.ACTION_POINTER_DOWN -> ThreeFingerSwipeDetector.Phase.POINTER_DOWN
+                MotionEvent.ACTION_POINTER_UP -> ThreeFingerSwipeDetector.Phase.POINTER_UP
+                MotionEvent.ACTION_UP -> ThreeFingerSwipeDetector.Phase.UP
+                else -> ThreeFingerSwipeDetector.Phase.CANCEL
+            },
+            pointerCount = event.pointerCount,
+            eventTime = event.eventTime,
+            centroidX = (0 until event.pointerCount).sumOf { event.getX(it).toDouble() }.toFloat() / event.pointerCount,
+            centroidY = (0 until event.pointerCount).sumOf { event.getY(it).toDouble() }.toFloat() / event.pointerCount,
+        ) ?: ThreeFingerSwipeDetector.Decision.PASS
+        if (event.pointerCount > maxPointersLogged) {
+            maxPointersLogged = event.pointerCount
+            if (maxPointersLogged == FLY_FINGERS) Log.i("OpenHC-Fly", "fly.touch 三根手指落到了投屏画面上（三指手势能过到应用）")
+        }
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) maxPointersLogged = 0
+        when (decision) {
+            ThreeFingerSwipeDetector.Decision.PASS -> deliver(touchMapper.onMotionEvent(event))
+            // 第三根手指落下了：手机上正在进行的触摸先取消（不给手机留下半截的两指滑动）。
+            ThreeFingerSwipeDetector.Decision.ARM -> deliver(touchMapper.cancel())
+            ThreeFingerSwipeDetector.Decision.FLY_LEFT, ThreeFingerSwipeDetector.Decision.FLY_RIGHT ->
+                onFlyGesture?.invoke(decision)
+            else -> Unit
+        }
     }
 
     private fun replaceSurfaceListener(listener: SurfaceListener?) {
@@ -232,5 +295,11 @@ class ProjectionView @JvmOverloads constructor(
     private companion object {
         /** 按下点在黑边里、离画面边缘不超过这个距离时仍然接受（钳到边缘），方便从边缘滑入的手势。 */
         const val EDGE_SLOP_DP = 24f
+
+        /** 三指手势：质心滑这么远才算一次（DiPlay-Geely-E01 的取值）。 */
+        const val FLY_SWIPE_DISTANCE_DP = 72f
+        const val FLY_SWIPE_DIRECTION_RATIO = 1.15f
+        const val FLY_ARM_WINDOW_MILLIS = 350L
+        const val FLY_FINGERS = 3
     }
 }

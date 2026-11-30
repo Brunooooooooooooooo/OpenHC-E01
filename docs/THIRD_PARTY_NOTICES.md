@@ -23,5 +23,6 @@
 | 来源 | 版本 | 许可 | 移植到 |
 |---|---|---|---|
 | OpenHarmony security_device_auth（deviceauth_lite） | OpenHarmony-v4.0-Release，提交 d7f9169 | Apache-2.0，原文见 [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt) | `core/auth`：`HcError.kt`、`KotlinAccessoryAuthenticator.kt`、`hichain/HiChainMessages.kt`、`hichain/KeyAgreement.kt`（改写为 Kotlin，文件头保留原版权与许可声明并注明改动） |
+| [DiPlay-Geely-E01](https://github.com/MarioZero99/DiPlay-Geely-E01)（仪表飞屏的参考实现，参考代码快照在 `vendor/diplay-cluster-fly/`） | 提交 473fdc8 | GPL-3.0，原文即本项目的 [LICENSE](../LICENSE) | `core/instrument`（状态机、指令序列、三指手势、日志判定，连同测试）、`platform` 的 `ClusterFlyMcu`、`ClusterMirror`、应用里的 `instrument/`（改写为 OpenHC 的宿主）；文件头注明来源和改动。其中 `ThreeFingerSwipeDetector.kt` 上游标注 AGPL-3.0-only，按 GPL-3.0 第 13 条并入本项目（GPL-3.0） |
 
 以后移植宽松许可的代码时，在上表登记来源、版本、许可，并在移植后的文件头保留原版权与许可声明、注明改动。

@@ -30,6 +30,8 @@ include(":core:dmsdp")
 include(":core:hisight")
 // 会话编排：把上面几层串成一次完整连接，并提供基于 java.net 的阻塞 I/O 执行器（纯 JVM）。
 include(":core:session")
+// 仪表飞屏（DiPlay-Geely-E01 移植来的状态机和指令序列）：纯 JVM。
+include(":core:instrument")
 
 // 安卓适配层（USB、网络、解码、蓝牙、WiFi）。
 include(":platform")

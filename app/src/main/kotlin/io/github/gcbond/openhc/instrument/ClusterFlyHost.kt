@@ -1,0 +1,464 @@
+package io.github.gcbond.openhc.instrument
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.hardware.display.DisplayManager
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Display
+import android.view.Surface
+import android.widget.Toast
+import io.github.gcbond.openhc.MainActivity
+import io.github.gcbond.openhc.core.instrument.ClusterFlyController
+import io.github.gcbond.openhc.core.instrument.ClusterFlyGate
+import io.github.gcbond.openhc.core.instrument.ClusterFlyLog
+import io.github.gcbond.openhc.core.instrument.ClusterFlySequencer
+import io.github.gcbond.openhc.core.instrument.FlyChain
+import io.github.gcbond.openhc.core.instrument.FlyChainLog
+import io.github.gcbond.openhc.core.instrument.FlyCommand
+import io.github.gcbond.openhc.core.instrument.FlyDisplayInfo
+import io.github.gcbond.openhc.core.instrument.FlyPhase
+import io.github.gcbond.openhc.core.instrument.ThreeFingerSwipeDetector
+import io.github.gcbond.openhc.core.instrument.chooseClusterDisplay
+import io.github.gcbond.openhc.core.instrument.displayLines
+import io.github.gcbond.openhc.platform.instrument.ClusterFlyMcu
+import io.github.gcbond.openhc.platform.log.Log
+import io.github.gcbond.openhc.platform.media.ClusterMirror
+import io.github.gcbond.openhc.platform.media.DisplayRefreshRate
+import io.github.gcbond.openhc.platform.media.VideoDecoder
+import io.github.gcbond.openhc.settings.AppSettings
+
+/**
+ * 仪表飞屏在 OpenHC 里的宿主：把状态机（core 的 [ClusterFlyController]）、车机指令（[ClusterFlyMcu] + 两个广播）、
+ * 画面镜像（[ClusterMirror]）和仪表窗口（[FlyClusterPresentation]）串起来。DiPlay 那边这一层长在 CarPlayHostActivity 里，
+ * 这里单独成一个类，MainActivity 只做三件事：解码器来了交给 [attachDecoder]、手势交给 [onGesture]、销毁时 [close]。
+ *
+ * 两条路，由设置「仪表飞屏」决定：
+ * - 关（默认）：和以前完全一样，解码器直接出中控的 SurfaceView；
+ * - 开：解码器整个会话都出在 [ClusterMirror] 的纹理上，GL 线程画到中控；三指左滑 / 「仪表」按钮后再多挂一个仪表窗口。
+ *   E01（安卓 5.1）上解码器换 Surface 必然重建、要等下一个关键帧，HiCar 又没法请求关键帧，所以不照 DiPlay 那样
+ *   「飞屏时才把解码器换到纹理上」——那样每次飞屏画面都要黑一阵。
+ *
+ * 1885（掀开仪表的地图层）只能由 Extraservice 的 ThreeFingerReceiver 去写，本应用只发三指广播，然后抄它自己的 logcat
+ * 看页到底翻没翻（[FlyTraceCapture]）：这台车没有 adb，导出的日志是唯一的证据。
+ */
+internal class ClusterFlyHost(private val activity: MainActivity, private val settings: AppSettings) {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 这一次投屏的控制器；没有投屏、或者设置关着时为 null。 */
+    private var controller: ClusterFlyController? = null
+
+    /** GL 镜像；设置开着、投屏中、且建得起来时非 null。 */
+    private var mirror: ClusterMirror? = null
+
+    /** 正对着镜像画面的解码器。 */
+    private var mirrorDecoder: VideoDecoder? = null
+
+    /** 这次投屏 GL 这条路已经失败过：退回直出，不再试。 */
+    private var mirrorRefused = false
+
+    private var presentation: FlyClusterPresentation? = null
+
+    /** 正在进行的那一次挂图的链路，各步的结果。 */
+    private var chain: FlyChain? = null
+
+    private var videoWidth = 0
+    private var videoHeight = 0
+
+    /** 最近一条三指广播发出时的系统时间，给 [FlyTraceCapture] 筛日志行用。 */
+    @Volatile
+    private var pageSentAtWallMs = 0L
+
+    private var lastDebugAt = Long.MIN_VALUE
+
+    /** 设置里开着「仪表飞屏」。 */
+    val enabled: Boolean get() = settings.clusterFly
+
+    /** 画面正走 GL 镜像（设置开着才可能）。 */
+    val mirrored: Boolean get() = mirror != null
+
+    /** 仪表上正在飞（或正在飞过去）。给界面上的按钮定文字。 */
+    val busy: Boolean
+        get() = when (controller?.phase) {
+            FlyPhase.PUSHING, FlyPhase.WAITING_FOR_VIDEO -> true
+            else -> false
+        }
+
+    /**
+     * 解码器来了 / 换了 / 没了（界面线程）。同一条解码器重复传没有影响。
+     * 设置关着就是直出：交给 [io.github.gcbond.openhc.projection.ProjectionView.attachDecoder]；
+     * 开着就先把解码器换到镜像的纹理上，中控的 Surface 由镜像接手。
+     */
+    fun attachDecoder(decoder: VideoDecoder?) {
+        val old = mirrorDecoder
+        if (decoder === old) return
+        if (decoder == null) mirrorRefused = false
+        if (old != null) {
+            // 旧的解码器要走了：仪表上还飞着就先收回来（要走完关闭序列，不能直接扔），再让解码器离开纹理，最后关镜像。
+            detachFromMirror()
+        }
+        if (decoder == null || !enabled || mirrorRefused) {
+            activity.projectionView.attachDecoder(decoder)
+            return
+        }
+        val created = ClusterMirror { line -> Log.i(TAG, line) }
+        val texture = created.start(videoWidth, videoHeight, mirrorListener)
+        if (texture == null) {
+            created.close()
+            mirrorRefused = true
+            Log.w(TAG, "飞屏：GL 镜像建不起来，这次投屏退回解码器直出")
+            activity.projectionView.attachDecoder(decoder)
+            return
+        }
+        mirror = created
+        mirrorDecoder = decoder
+        controller = newController().also { it.onCarPlayStarted() }
+        decoder.setSurface(texture)
+        activity.projectionView.setSurfaceListener { surface ->
+            if (surface != null) {
+                decoder.setDisplayTiming(DisplayRefreshRate.timingOf(activity.projectionView.display))
+                created.attachCenter(surface)
+            } else {
+                created.detachCenter()
+            }
+        }
+        Log.i(TAG, "飞屏：解码器输出走 GL 镜像（中控${videoWidth}x${videoHeight}），三指左滑或点「仪表」推到仪表")
+    }
+
+    /** 画面尺寸（解码器给的）：镜像给纹理定缓冲大小。 */
+    fun setVideoSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        videoWidth = width
+        videoHeight = height
+        mirror?.setFrameSize(width, height)
+    }
+
+    /** 三指手势的结果（界面线程）。 */
+    fun onGesture(decision: ThreeFingerSwipeDetector.Decision) {
+        controller?.onGesture(decision)
+    }
+
+    /** 投屏页上「仪表」按钮：没飞就飞过去，飞着就收回来。 */
+    fun toggle() {
+        val fly = controller
+        if (fly == null) {
+            toast("还没进入投屏，仪表不会换页")
+            return
+        }
+        val wasBusy = fly.phase != FlyPhase.IDLE
+        fly.onToggle()
+        if (!wasBusy) toast("正在推到仪表：车机要求指令间隔 1 秒，大约要 4 秒，请稍等")
+    }
+
+    /**
+     * 诊断页「仪表」一排按钮：不看状态机，直接发一条指令（三指广播照抄 Extraservice 的日志）。
+     * 用来实车验证普通应用发的广播 Extraservice 认不认、RpcService 写不写得进去；两次之间至少隔 1 秒。
+     */
+    fun debug(command: FlyCommand) {
+        val now = SystemClock.uptimeMillis()
+        if (lastDebugAt != Long.MIN_VALUE && now - lastDebugAt < ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS) {
+            toast("刚才那条还没过 1 秒，稍等再按")
+            return
+        }
+        lastDebugAt = now
+        val ok = sendCommand(command)
+        Log.i(TAG, "fly.debug ${command.name} $ok")
+        val what = when (command) {
+            FlyCommand.NAV_ON -> "导航开（广播）"
+            FlyCommand.NAV_MODE_ON -> "导航模式开（1900 + 1899）"
+            FlyCommand.NAV_FRONT -> "导航在前（1887）"
+            FlyCommand.FLY_LEFT -> "飞到仪表（三指广播，1885 由 Extraservice 写）"
+            FlyCommand.FLY_RIGHT -> "飞回中控（三指广播）"
+            FlyCommand.NAV_MODE_OFF -> "导航模式关（1900 + 1899）"
+            FlyCommand.NAV_OFF -> "导航关（广播）"
+            FlyCommand.NAV_BACK -> "导航在后（1887）"
+        }
+        toast("已发：$what（${if (ok) "发出去了" else "没发出去"}）。看仪表有没有反应，结果记在诊断日志里")
+    }
+
+    /** 投屏结束了（解码器没了之前调，见 [attachDecoder]）：仪表上还飞着就走关闭序列。 */
+    private fun endFly() {
+        val fly = controller ?: return
+        if (fly.phase == FlyPhase.IDLE) return
+        fly.onCarPlayEnded()
+        // 关闭序列要分三步、隔着两秒才发完；控制器这时候不能 close（close 会作废排着的步骤）。
+        mainHandler.postDelayed({ fly.close() }, CLOSE_SETTLE_MILLIS)
+    }
+
+    /** Activity 要没了：仪表上还飞着就收回来（连接本身归服务管，这里不动画面）。 */
+    fun close() = endFly()
+
+    /** 给诊断页和导出文件：预检四样在不在、现在什么状态。任意线程（只读）。 */
+    fun describe(): String {
+        val sb = StringBuilder()
+        val extras = ClusterFlySequencer.PACKAGE_EXTRASERVICE
+        val pm = activity.packageManager
+        val threeFinger = runCatching {
+            pm.getReceiverInfo(ComponentName(extras, ClusterFlySequencer.RECEIVER_THREE_FINGER), 0)
+            "有"
+        }.getOrElse { "没有（${it.javaClass.simpleName}）" }
+        val autonavi = runCatching {
+            pm.getReceiverInfo(ComponentName(extras, ClusterFlySequencer.RECEIVER_NAV_STATE), 0)
+            "有"
+        }.getOrElse { "没有" }
+        val rpc = ClusterFlyMcu.lookup() != null
+        sb.appendLine("设置「仪表飞屏」: ${if (enabled) "开" else "关"}；这次投屏${if (mirrored) "走 GL 镜像" else "直出"}" +
+            if (mirrorRefused) "（镜像建不起来，已退回直出）" else "")
+        sb.appendLine("仪表状态: ${controller?.phase ?: FlyPhase.IDLE}")
+        sb.appendLine("Extraservice（$extras）: 三指接收器 $threeFinger，导航状态接收器 $autonavi")
+        sb.appendLine("RpcService（写 MCU 1900/1887/1899）: ${if (rpc) "在" else "拿不到"}")
+        val displays = displayInfos()
+        displayLines(displays, chooseClusterDisplay(displays)).forEach { sb.appendLine(it.replace("fly.", "")) }
+        return sb.toString().trimEnd()
+    }
+
+    private fun displayInfos(): List<FlyDisplayInfo> {
+        val manager = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            ?: return emptyList()
+        return manager.displays.map {
+            FlyDisplayInfo(it.displayId, it.name, it.width, it.height, it.displayId == Display.DEFAULT_DISPLAY)
+        }
+    }
+
+    // ---------------------------------------------------------------- 控制器的回调
+
+    private fun newController(): ClusterFlyController = ClusterFlyController(
+        commands = { sendCommand(it) },
+        showWarning = { text -> toast(text) },
+        log = { line -> Log.i(TAG, line) },
+        clock = { SystemClock.uptimeMillis() },
+        postDelayed = { delay, action -> mainHandler.postDelayed(action, delay) },
+        onLayerOpened = { attachClusterPresentation() },
+        onMain = { action -> mainHandler.post(action) },
+        onGiveUp = { dismissCluster() },
+        onPictureFailed = { at ->
+            val c = chain
+            if (c != null && at == "frame") c.frame = FlyChainLog.FALSE
+            emitPicture(c, FlyChainLog.FAIL, at)
+        },
+        confirmPage = { command, report ->
+            val which = if (command == FlyCommand.FLY_LEFT) "left" else "right"
+            val sentAt = pageSentAtWallMs
+            FlyTraceCapture.captureAfter(which, sentAt) { witness -> mainHandler.post { report(witness) } }
+        },
+        // 不照 DiPlay「出流就预置导航状态」：那会让仪表小区域一直亮着一张占位的导航卡片。
+        preArmOnStream = false,
+    )
+
+    /**
+     * 车机的指令，按序列器要的顺序发（DiPlay 的 sendFlyCommand）。
+     * 导航开 / 关是给 `AutoNaviReceiver` 的广播（KEY_TYPE 10019，EXTRA_STATE 8 开 / 9 关），设置车机的导航标志；
+     * 1900、1899、1887 直接写 RpcService，和车机自己的代理写的 Parcel 一样；翻页只发三指广播，1885 由 Extraservice 写。
+     * 返回 true 只表示「交出去了」，页翻没翻要看 Extraservice 的日志（[FlyTraceCapture]）。
+     */
+    private fun sendCommand(command: FlyCommand): Boolean {
+        val extras = ClusterFlySequencer.PACKAGE_EXTRASERVICE
+        return when (command) {
+            FlyCommand.NAV_MODE_ON, FlyCommand.NAV_MODE_OFF -> {
+                val on = command == FlyCommand.NAV_MODE_ON
+                val ok = ClusterFlyMcu.send1900(on)
+                Log.i(TAG, ClusterFlyLog.mcu1900(on, ok))
+                val ok1899 = ClusterFlyMcu.send1899Batch(on)
+                Log.i(TAG, ClusterFlyLog.mcu1899(on, ok1899))
+                ok
+            }
+
+            FlyCommand.NAV_FRONT, FlyCommand.NAV_BACK -> {
+                val front = command == FlyCommand.NAV_FRONT
+                val ok = ClusterFlyMcu.send(front)
+                Log.i(TAG, ClusterFlyLog.mcu(front, ok))
+                ok
+            }
+
+            FlyCommand.NAV_ON, FlyCommand.NAV_OFF -> {
+                val on = command == FlyCommand.NAV_ON
+                sendBroadcast(
+                    Intent(ClusterFlySequencer.ACTION_NAV_STATE)
+                        .setClassName(extras, ClusterFlySequencer.RECEIVER_NAV_STATE)
+                        .putExtra(ClusterFlySequencer.EXTRA_KEY_TYPE, ClusterFlySequencer.KEY_TYPE_NAV_STATE)
+                        .putExtra(ClusterFlySequencer.EXTRA_STATE, if (on) ClusterFlySequencer.STATE_NAV_ON else ClusterFlySequencer.STATE_NAV_OFF),
+                )
+                Log.i(TAG, ClusterFlyLog.broadcast(on))
+                true
+            }
+
+            FlyCommand.FLY_LEFT, FlyCommand.FLY_RIGHT -> {
+                val open = command == FlyCommand.FLY_LEFT
+                pageSentAtWallMs = System.currentTimeMillis()
+                sendBroadcast(
+                    Intent(ClusterFlySequencer.ACTION_THREE_FINGER)
+                        .setClassName(extras, ClusterFlySequencer.RECEIVER_THREE_FINGER)
+                        .putExtra(
+                            ClusterFlySequencer.EXTRA_DIRECTION,
+                            if (open) ClusterFlySequencer.DIRECTION_LEFT else ClusterFlySequencer.DIRECTION_RIGHT,
+                        ),
+                )
+                Log.i(TAG, ClusterFlyLog.pageBroadcast(open))
+                true
+            }
+        }
+    }
+
+    private fun sendBroadcast(intent: Intent): Boolean = try {
+        activity.sendBroadcast(intent)
+        true
+    } catch (thrown: RuntimeException) {
+        Log.w(TAG, "fly.broadcast failed ${thrown.javaClass.simpleName}")
+        false
+    }
+
+    private fun toast(text: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { toast(text) }
+            return
+        }
+        Toast.makeText(activity, text, Toast.LENGTH_SHORT).show()
+    }
+
+    // ---------------------------------------------------------------- 仪表窗口
+
+    /**
+     * 三指广播发出去了，在仪表那块屏上开窗口。显示屏清单里挑非默认的那块（嘉际是 1920x720，别的尺寸就取第一块非默认的）。
+     */
+    private fun attachClusterPresentation() {
+        val fly = controller ?: return
+        val glass = mirror
+        if (glass == null) {
+            fly.onMirrorFailed()
+            return
+        }
+        val manager = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val infos = if (manager == null) emptyList() else displayInfos()
+        val chosen = chooseClusterDisplay(infos)
+        displayLines(infos, chosen).forEach { Log.i(TAG, it) }
+        val c = FlyChain()
+        chain = c
+        if (chosen == null || manager == null) {
+            // 1885 已经掀开了地图层，却没有可以画的屏：盖回去。
+            c.display = FlyChainLog.NONE
+            emitPicture(c, FlyChainLog.FAIL, "display")
+            fly.onMirrorFailed()
+            return
+        }
+        c.display = chosen.id.toString()
+        val display = manager.displays.firstOrNull { it.displayId == chosen.id }
+        if (display == null) {
+            emitPicture(c, FlyChainLog.FAIL, "display")
+            fly.onMirrorFailed()
+            return
+        }
+        var created: FlyClusterPresentation? = null
+        val presentation = FlyClusterPresentation(activity, display) { surface ->
+            onClusterSurface(created, surface)
+        }
+        created = presentation
+        try {
+            presentation.show()
+        } catch (error: RuntimeException) {
+            Log.i(TAG, "fly.display show failed ${error.javaClass.simpleName}")
+            emitPicture(c, FlyChainLog.FAIL, "show")
+            fly.onMirrorFailed()
+            return
+        }
+        c.show = FlyChainLog.TRUE
+        Log.i(TAG, "fly.display show ok id=${chosen.id}")
+        this.presentation = presentation
+    }
+
+    /** 仪表窗口的 Surface 来了 / 没了（界面线程）。 */
+    private fun onClusterSurface(p: FlyClusterPresentation?, surface: Surface?) {
+        if (p != null && presentation !== p) return
+        val fly = controller ?: return
+        val c = chain
+        if (surface == null) {
+            c?.surface = FlyChainLog.FALSE
+            Log.i(TAG, "fly.display surface lost")
+            emitPicture(c, FlyChainLog.FAIL, "surface")
+            mirror?.detachCluster()
+            fly.onMirrorFailed()
+            return
+        }
+        val glass = mirror
+        if (glass == null || !surface.isValid) {
+            c?.surface = FlyChainLog.FALSE
+            fly.onMirrorFailed()
+            return
+        }
+        c?.surface = FlyChainLog.TRUE
+        Log.i(TAG, "fly.display surface ready")
+        glass.attachCluster(surface)
+        fly.onMirrorStarted()
+    }
+
+    /** 收仪表窗口（右滑、失败、投屏结束都会走到）。 */
+    private fun dismissCluster() {
+        val p = presentation ?: return
+        presentation = null
+        mirror?.detachCluster()
+        p.closing = true
+        runCatching { p.dismiss() }
+            .onFailure { Log.w(TAG, "fly.display dismiss failed ${it.javaClass.simpleName}") }
+    }
+
+    /** 一次挂图只记一行汇总：第一次失败、或者第一帧，只记先到的那个。 */
+    private fun emitPicture(chain: FlyChain?, result: String, at: String?) {
+        val c = chain ?: return
+        if (c.reported) return
+        c.reported = true
+        Log.i(TAG, c.line(result, at))
+    }
+
+    private val mirrorListener = object : ClusterMirror.Listener {
+        override fun onClusterFrame() {
+            mainHandler.post {
+                chain?.frame = FlyChainLog.TRUE
+                emitPicture(chain, FlyChainLog.FRAME, null)
+                controller?.onMirrorReady()
+            }
+        }
+
+        override fun onWindowBroken(slot: Int) {
+            mainHandler.post {
+                when (slot) {
+                    ClusterMirror.SLOT_CLUSTER -> controller?.onMirrorFailed()
+                    else -> onCenterBroken()
+                }
+            }
+        }
+    }
+
+    /** 中控那块窗口画不上去了（Surface 在背后被销毁之类）：这次投屏退回解码器直出，别让画面冻着。 */
+    private fun onCenterBroken() {
+        if (mirror == null) return
+        Log.w(TAG, "飞屏：中控窗口画不上去了，这次投屏退回解码器直出")
+        mirrorRefused = true
+        val decoder = mirrorDecoder
+        // 先和镜像脱钩，再走一遍 attachDecoder：mirrorRefused 已经置上，会落到直出那条路。
+        detachFromMirror()
+        attachDecoder(decoder)
+    }
+
+    private fun detachFromMirror() {
+        val old = mirrorDecoder ?: return
+        val fly = controller
+        if (fly != null && fly.phase != FlyPhase.IDLE) endFly() else fly?.close()
+        mirror?.detachCenter()
+        old.setSurface(null)
+        dismissCluster()
+        mirror?.close()
+        mirror = null
+        mirrorDecoder = null
+        controller = null
+        chain = null
+    }
+
+    private companion object {
+        const val TAG = ClusterFlyLog.TAG
+
+        /** 关闭序列发完（两个 1 秒间隔）再多留一会儿，才让控制器作废排着的步骤。 */
+        const val CLOSE_SETTLE_MILLIS = 5_000L
+    }
+}
