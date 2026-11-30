@@ -847,7 +847,7 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("内核: ${System.getProperty("os.version")}")
         sb.appendLine()
         sb.appendLine("═══ 应用信息 ═══")
-        sb.appendLine("E01Link：吉利 E01 车机的 HiCar 投屏接收端，基于开源项目 OpenHC（GGBondLab/OpenHC）改造")
+        sb.appendLine("E01Link：吉利 ICON 2020（Geely ICON）E01 车机 HiCar 接收端。亿咖通 ECARX、GKUI 19、FS11、MT6735、Android 5.1 / API 22。基于开源项目 OpenHC 改造")
         sb.appendLine("版本: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         sb.appendLine("构建: ${BuildConfig.BUILD_ID}")
         sb.appendLine("连接参数: ${if (IdentityLoader.load(this) is IdentityLoader.Result.Loaded) "已带" else "缺"}")

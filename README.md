@@ -1,10 +1,8 @@
-# E01Link（OpenHC-E01）
+# E01Link
 
-给 **吉利 E01 车机**（亿咖通 E01，MT6735，GKUI19，Android 5.1）安装华为 HiCar 投屏。
+吉利 ICON 2020（Geely ICON）E01 车机 HiCar 接收端。亿咖通 ECARX、GKUI 19、FS11、MT6735、Android 5.1 / API 22。
 
-E01 出厂阉割了 CarPlay、HiCar、CarLife，没有官方手机互联功能。这个项目让 E01 车主通过安装 APK 实现华为手机 HiCar 投屏。
-
-基于开源项目 [OpenHC](https://github.com/GGBondLab/OpenHC)（GPL-3.0）改造，借鉴了 [DiPlay-Geely-E01](https://github.com/MarioZero99/DiPlay-Geely-E01)（星瑞 E01 同平台）的 WiFi 热点和 root 方案。
+基于开源项目 [OpenHC](https://github.com/GGBondLab/OpenHC)（GPL-3.0）改造。
 
 ## 进度
 
@@ -17,7 +15,7 @@ E01 出厂阉割了 CarPlay、HiCar、CarLife，没有官方手机互联功能�
 - minSdk 降到 22（Android 5.1），改用传统 Views，补了一批 API 22 兼容
 - WiFi 热点：反射 `setWifiApEnabled`，车机厂商 ExtraUtilsService root 兜底
 - 蓝牙地址：多路自动探测，车友不需要手填
-- 蓝牙：E01 的蓝牙芯片由车机自带的 `车机蓝牙组件` 进程独占管理，普通应用用不了。本应用运行时用 root 把这个进程临时换成一份带 SPP 拨号能力的版本，用来给手机拨 HiCar 的蓝牙通道；应用退出时换回原车进程。替换版的来源和打补丁的脚本见 `tools/e01/`，仓库不附带二进制
+- 蓝牙：E01 的蓝牙芯片由车机自带的 `车机蓝牙组件` 进程独占管理，普通应用用不了。本应用运行时用 root 把这个进程临时换成一份带 SPP 拨号能力的版本，用来给手机拨 HiCar 的蓝牙通道；应用退出时换回原车进程
 - USB 过流保护后可在应用内恢复 USB 口，不用重启车机
 - 熄屏 / 关机时自动停连接、恢复车机原状
 

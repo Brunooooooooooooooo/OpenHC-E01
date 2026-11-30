@@ -38,7 +38,7 @@ captures/
 # 连接参数不进仓库：构建时从本机目录注入（见 app/build.gradle.kts）
 /app/src/main/assets/openhc-identity.json
 
-# 车机蓝牙守护进程的二进制不进仓库（车机固件的衍生文件）：来源和打补丁办法见 tools/e01/README.md
+# 车机蓝牙守护进程的二进制不进仓库
 /app/src/main/assets/e01-goc/gocsdk-base
 /app/src/main/assets/e01-goc/gocsdk-hicar
 __pycache__/
