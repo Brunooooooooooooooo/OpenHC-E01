@@ -72,13 +72,33 @@ object E01UsbWatch {
 
     private val PLUGGED = Regex("^1-1\\.4(\\s|\\.)|^1-1\\.(2|4|5)\\.\\d")
 
+    /** 这一行设备是不是挂在车主口上的（[plugged] 用）。 */
+    fun isPlugged(line: String): Boolean = PLUGGED.containsMatchIn(line)
+
+    /** 巡检线程之外看了一眼设备树（比如恢复之后）：记成最近一次看到的，界面和报告马上能用新结果。 */
+    fun recordTree(tree: List<String>) {
+        this.tree = tree
+    }
+
+    /** 应用上下文（恢复时解集线器小工具用）；没有就只做断电再上电，不做端口复位和重新探测。 */
+    @Volatile
+    private var appContext: android.content.Context? = null
+
+    /** 这次进程里自动做过几次「重新探测集线器」：TBox 和车机网络会断几秒，自动只做 [MAX_AUTO_REPROBES] 次。 */
+    @Volatile
+    var autoReprobes: Int = 0
+        private set
+
+    private const val MAX_AUTO_REPROBES = 1
+
     /**
      * 车主能插的口上现在认出来的设备：直接插在 4 号口的（`1-1.4`）和挂在 2、4、5 号口下面集线器里的（`1-1.N.M`）。
      * 插着集线器和手机时这里是空的，就是车机内核根本没看到它们（线不通、集线器没上游供电，或口被过电保护屏蔽了）。
      */
     fun plugged(): List<String> = tree.orEmpty().filter { PLUGGED.containsMatchIn(it) }
 
-    fun start() {
+    fun start(context: android.content.Context? = null) {
+        context?.let { appContext = it.applicationContext ?: it }
         if (started) return
         started = true
         Thread({
@@ -120,10 +140,13 @@ object E01UsbWatch {
                         if (cutRounds >= 2 && plugged.isEmpty() && autoCycles < MAX_AUTO_CYCLES) {
                             autoCycles++
                             autoCycledAt = System.currentTimeMillis()
-                            Log.w(TAG, "车主口 ${cut.joinToString("/")} 的供电断着（第 $cutRounds 轮），一个设备都没认出：自动断电再上电（第 $autoCycles 次）")
-                            val results = E01UsbProtect.cycleAllBestEffort(E01UsbProtect.CUT_MILLIS)
-                            Log.i(TAG, "自动断电再上电：${results.joinToString { "${it.port.name}=${if (it.success) "上电了" else "没成（${it.detail}）"}" }}；再等 3 秒看认没认出")
-                            Thread.sleep(3_000L)
+                            Log.w(TAG, "车主口 ${cut.joinToString("/")} 的供电断着（第 $cutRounds 轮），一个设备都没认出：自动恢复（第 $autoCycles 次）")
+                            // 由轻到重：断电再上电 → 端口复位 → 重新探测集线器（只自动做一次）；见 E01UsbRecovery。
+                            val allowReprobe = autoReprobes < MAX_AUTO_REPROBES
+                            if (allowReprobe) autoReprobes++
+                            val outcome = E01UsbRecovery.recover(appContext, allowReprobe)
+                            for (line in outcome.text.lines().takeLast(6)) Log.i(TAG, "  $line")
+                            Thread.sleep(1_000L)
                             lastState = null
                             lastTree = null
                             cutRounds = 0
@@ -143,6 +166,6 @@ object E01UsbWatch {
     }
 
     /** 每个设备一行：地址 厂商:产品 产品名（读不到的略）。 */
-    private const val TREE_COMMAND =
+    const val TREE_COMMAND =
         "for f in /sys/bus/usb/devices/*; do case \"\$f\" in *:*) continue;; esac; echo \"\${f##*/} \$(cat \$f/idVendor 2>/dev/null):\$(cat \$f/idProduct 2>/dev/null) \$(cat \$f/product 2>/dev/null)\"; done"
 }

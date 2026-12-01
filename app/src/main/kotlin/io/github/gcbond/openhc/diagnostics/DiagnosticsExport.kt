@@ -86,6 +86,17 @@ internal object DiagnosticsExport {
     @Volatile
     var liveReport: ((Context) -> String)? = null
 
+    /** 和导出到 U 盘一模一样的报告，放内存里（几 MB），给「传到电脑」（[RemoteUpload]）用。阻塞。 */
+    fun reportBytes(app: Context): ByteArray {
+        LogRecorder.flush()
+        val out = java.io.ByteArrayOutputStream()
+        writeReport(app.applicationContext ?: app, out, Date())
+        return out.toByteArray()
+    }
+
+    /** 报告文件名（和 U 盘上的一样）。 */
+    fun reportName(): String = DiagnosticsReport.fileName(SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
+
     private fun writeReport(app: Context, out: OutputStream, now: Date) {
         val writer = out.bufferedWriter(Charsets.UTF_8)
         writer.write(DiagnosticsReport.header(facts(app, now)))

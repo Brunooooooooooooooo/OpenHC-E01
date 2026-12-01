@@ -598,13 +598,20 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showRemoteDebug() }
         }
         io.github.gcbond.openhc.diagnostics.RemoteDebug.attach(this)
+        // E01：车机有网 → 诊断报告和实时日志直接发到电脑上跑的 tools/diagrecv/recv.py（见 RemoteUpload）。
+        val diagUploadBtn = Button(this).apply {
+            text = "传到电脑"
+            if (wide) textSize = 18f
+            visibility = if (e01Features()) View.VISIBLE else View.GONE
+            setOnClickListener { showRemoteUpload() }
+        }
         val diagBackBtn = Button(this).apply {
             text = getString(R.string.action_back)
             if (wide) textSize = 18f
             setOnClickListener { showScreen(Screen.HOME) }
         }
         diagBar.addView(diagTitleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagNetBtn, diagBackBtn)) {
+        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagNetBtn, diagUploadBtn, diagBackBtn)) {
             b.setPadding(dp(16), 0, dp(16), 0)
             diagBar.addView(
                 b,
@@ -994,41 +1001,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 把被车机过电保护屏蔽的两个 USB 口（usb1、usb2）恢复：现在是「断电再上电」（[io.github.gcbond.openhc.platform.usb.E01UsbProtect.powerCycle]）。
-     * 2026-12-01 实车：过流后只发「开」、开关回到 on，插着的手机还是不认出（11-30 那次是开关断→上电之后 1 秒就认出来了），
-     * 所以一律让插着的设备掉一次电，内核才会当它重新插入去认。结果接着写在 USB 窗口里。
+     * 把被车机过电保护屏蔽的两个 USB 口（usb1、usb2）恢复：整套由轻到重（[io.github.gcbond.openhc.platform.usb.E01UsbRecovery.recover]）——
+     * 断电再上电 → 不行就复位集线器上的那个口 → 再不行让内核重新探测整个集线器（TBox 和车机网络断几秒）；
+     * 前后各问一次集线器口的状态，最后按集线器说的给结论。结果接着写在 USB 窗口里。
+     *
+     * 2026-12-01 实车：车主按了恢复、反复插拔 20 分钟都没认出，内核在 1-1.2 上连内部设备都没回来，所以光断电再上电不够。
      */
     private fun restoreUsbPorts(text: TextView) {
         if (usbRestoring) {
             Toast.makeText(this, "正在恢复 USB 口，稍等…", Toast.LENGTH_SHORT).show()
             return
         }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("恢复 USB 口")
+            .setMessage(
+                "会按顺序试：① 两个口断电 1.5 秒再上电；② 还没认出就复位集线器上的口；③ 再不行让内核重新探测整个集线器" +
+                    "（TBox 和车机网络会断几秒再回来，蓝牙不受影响）。哪一步认出了就停。\n\n继续吗？",
+            )
+            .setPositiveButton("继续") { _, _ -> runUsbRecovery(text) }
+            .setNegativeButton("取消", null)
+            .show()
+        Touch.decorate(dialog.window!!.decorView)
+    }
+
+    private fun runUsbRecovery(text: TextView) {
         usbRestoring = true
-        text.append("\n\n----- 恢复 USB 口：断电 1.5 秒再上电，请稍等… -----\n")
+        text.append("\n\n----- 恢复 USB 口：断电再上电 → 端口复位 → 重新探测集线器（认出就停），请稍等… -----\n")
         lifecycleScope.launch {
-            val before = io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged()
-            val results = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                io.github.gcbond.openhc.platform.usb.E01UsbProtect.cycleAllBestEffort()
+            val outcome = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                io.github.gcbond.openhc.platform.usb.E01UsbRecovery.recover(this@MainActivity, allowReprobe = true)
             }
-            // 上电后给内核几秒认设备，再看一眼车主口上认出了什么。
-            kotlinx.coroutines.delay(3_000L)
             usbRestoring = false
-            val after = io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged()
             val clock = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
-            val sb = StringBuilder("----- 恢复 USB 口（").append(clock).append("） -----\n")
-            sb.appendLine("恢复前车主口上认出的设备：${if (before.isEmpty()) "没有" else before.joinToString(" | ")}")
-            for (r in results) sb.appendLine("  ${r.port.name}（${r.port.hubPort}）：${r.detail}")
-            if (results.all { it.success }) {
-                sb.appendLine("  两个口都上电了。")
-            } else if (results.any { it.success }) {
-                sb.appendLine("  只恢复了一部分（见上）。")
-            } else {
-                sb.appendLine("  没恢复，只能重启车机。把这段发给开发者。")
-            }
-            sb.appendLine("  上电 3 秒后车主口上认出的设备：${if (after.isEmpty()) "没有（手机插着的话现在应该认出来了；没有就拔下来，等 3 秒再插）" else after.joinToString(" | ")}")
-            Log.i("OpenHC-Main", "恢复 USB 口（断电再上电）：${results.joinToString { "${it.port.name}=${it.ok ?: "无应答"}" }}；之后认出 ${after.size} 个")
+            val sb = StringBuilder("----- 恢复 USB 口（").append(clock).append("） -----\n").appendLine(outcome.text)
+            Log.i("OpenHC-Main", "恢复 USB 口到第 ${outcome.steps} 步：${if (outcome.recovered) "认出 ${outcome.plugged.size} 个" else "没认出"}")
             if (usbDialog?.isShowing == true) text.append(sb)
-            else android.widget.Toast.makeText(this@MainActivity, "恢复 USB 口：${results.joinToString { "${it.port.name} ${if (it.success) "已上电" else "没恢复"}" }}${if (after.isEmpty()) "，还没认出手机：拔下来等 3 秒再插" else "，认出 ${after.size} 个设备"}", android.widget.Toast.LENGTH_LONG).show()
+            else {
+                val last = outcome.text.lines().lastOrNull { it.isNotBlank() }?.trim() ?: ""
+                android.widget.Toast.makeText(this@MainActivity, if (outcome.recovered) "恢复 USB 口：认出 ${outcome.plugged.size} 个设备" else "恢复 USB 口没认出：$last", android.widget.Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -1174,6 +1185,145 @@ class MainActivity : AppCompatActivity() {
         }
         bg({ io.github.gcbond.openhc.diagnostics.RemoteDebug.describe(io.github.gcbond.openhc.diagnostics.RemoteDebug.snapshot()) + "\n\n" + io.github.gcbond.openhc.diagnostics.RemoteDebug.hotspot() })
     }
+
+    private var uploadDialog: android.app.AlertDialog? = null
+
+    /** 现在用的电脑（手填或上次找到的）；上传、实时日志都发到这里。 */
+    private var uploadTarget: io.github.gcbond.openhc.diagnostics.RemoteUpload.Target? = null
+
+    /**
+     * 「传到电脑」（E01）：电脑上跑 `python tools/diagrecv/recv.py`，车机和电脑同一个网。这里找电脑（UDP 广播）或手填 IP，
+     * 然后把诊断报告整个发过去、或者开着实时日志边跑边看。见 [io.github.gcbond.openhc.diagnostics.RemoteUpload]。
+     */
+    private fun showRemoteUpload() {
+        if (uploadDialog?.isShowing == true) return
+        if (uploadTarget == null) uploadTarget = io.github.gcbond.openhc.diagnostics.RemoteUpload.saved(this)
+        val text = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            text = "正在查…"
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(text) }
+        val address = android.widget.EditText(this).apply {
+            hint = "电脑 IP:端口（找得到就不用填），如 192.168.43.100:8787"
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(0x88FFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            uploadTarget?.let { setText(it.key) }
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), 0, dp(8), dp(8))
+            addView(address, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(260)))
+        }
+        fun status() {
+            val target = uploadTarget
+            val session = io.github.gcbond.openhc.diagnostics.RemoteUpload.live
+            text.text = buildString {
+                appendLine("电脑：${target?.display ?: "还没找到（点「找电脑」，或在上面填电脑 IP 后点「用这个地址」）"}")
+                appendLine("电脑上：python tools/diagrecv/recv.py（同一网段：电脑连车机热点，或都在车机 TBox 网 / 手机热点）")
+                appendLine("实时日志：${if (session?.running == true) "开着（已发 ${session.sent} 行${session.lastError?.let { "，最近一次出错：$it" } ?: ""}）" else "没开"}")
+                appendLine("车机的地址：$lastAddresses")
+            }
+        }
+        fun bg(work: () -> String, into: Boolean = true) {
+            lifecycleScope.launch {
+                val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { runCatching { work() }.getOrElse { "出错：${it.javaClass.simpleName}：${it.message}" } }
+                if (uploadDialog?.isShowing != true) return@launch
+                if (into) {
+                    status()
+                    if (out.isNotEmpty()) text.append("\n\n$out")
+                } else {
+                    text.append("\n\n$out")
+                }
+            }
+        }
+        uploadDialog = android.app.AlertDialog.Builder(this)
+            .setTitle("传到电脑（车机有网时用）")
+            .setView(column)
+            .apply {
+                setPositiveButton("上传诊断报告", null)
+                setNeutralButton("找电脑", null)
+            }
+            .setNegativeButton(getString(R.string.action_back), null)
+            .create()
+        uploadDialog?.apply {
+            setOnShowListener { d ->
+                (d as android.app.AlertDialog).getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                    val target = uploadTarget ?: parseUploadTarget(address.text?.toString().orEmpty()) ?: run { bg({ "先找电脑，或填电脑 IP 点「用这个地址」" }) ; return@setOnClickListener }
+                    bg({ io.github.gcbond.openhc.diagnostics.RemoteUpload.uploadReport(this@MainActivity, target).let { "诊断报告已发给 ${target.display}：$it" } })
+                }
+                (d as android.app.AlertDialog).getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+                    bg({
+                        val found = io.github.gcbond.openhc.diagnostics.RemoteUpload.discover()
+                        if (found.isEmpty()) "没找到电脑。确认电脑上 recv.py 在跑、车机和电脑在同一个网、电脑防火墙放行了 UDP 8788 / TCP 8787；或直接在上面填电脑 IP。"
+                        else {
+                            uploadTarget = found.first()
+                            io.github.gcbond.openhc.diagnostics.RemoteUpload.save(this@MainActivity, found.first())
+                            "找到 ${found.size} 台：${found.joinToString("；") { it.display }}\n用了 ${found.first().display}；它说：${io.github.gcbond.openhc.diagnostics.RemoteUpload.ping(found.first())}"
+                        }
+                    })
+                }
+                val bar = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                for ((label, work) in listOf<Pair<String, () -> String>>(
+                    "用这个地址" to {
+                        val t = parseUploadTarget(address.text?.toString().orEmpty())
+                        if (t == null) "地址不对（要像 192.168.43.100:8787 或只填 IP）" else {
+                            uploadTarget = t
+                            io.github.gcbond.openhc.diagnostics.RemoteUpload.save(this@MainActivity, t)
+                            "用 ${t.display}；它说：${io.github.gcbond.openhc.diagnostics.RemoteUpload.ping(t)}"
+                        }
+                    },
+                    "实时日志 开/关" to {
+                        val session = io.github.gcbond.openhc.diagnostics.RemoteUpload.live
+                        if (session?.running == true) {
+                            io.github.gcbond.openhc.diagnostics.RemoteUpload.stopLive()
+                            "实时日志已停（共 ${session.sent} 行）"
+                        } else {
+                            val t = uploadTarget ?: parseUploadTarget(address.text?.toString().orEmpty())
+                            if (t == null) "先找电脑或填地址" else {
+                                // 先把完整报告发一份当上下文，再开始实时；报告发不出去也照常实时。
+                                val report = runCatching { io.github.gcbond.openhc.diagnostics.RemoteUpload.uploadReport(this@MainActivity, t) }.getOrElse { "报告没发出去：${it.message}" }
+                                io.github.gcbond.openhc.diagnostics.RemoteUpload.startLive(t) { _ -> }
+                                "报告：$report\n实时日志开始（每秒发新行；电脑上滚动显示，浏览器 http://<电脑IP>:${t.port}/ 也能看）。再按一次停。"
+                            }
+                        }
+                    },
+                )) {
+                    bar.addView(Button(this@MainActivity).apply {
+                        this.text = label
+                        textSize = 13f
+                        setPadding(dp(12), 0, dp(12), 0)
+                        setOnClickListener { bg(work, into = false) }
+                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+                }
+                column.addView(bar, 1)
+                Touch.decorate(uploadDialog!!.window!!.decorView)
+            }
+            setOnDismissListener { uploadDialog = null }
+            show()
+        }
+        status()
+        bg({
+            lastAddresses = io.github.gcbond.openhc.diagnostics.RemoteDebug.addressesBrief()
+            "热点：${io.github.gcbond.openhc.diagnostics.RemoteDebug.hotspot()}"
+        })
+    }
+
+    /** 车机网卡的 IPv4 地址（「传到电脑」窗口显示用；后台线程更新，界面线程只读）。 */
+    @Volatile
+    private var lastAddresses: String = "查不到"
+
+    private fun parseUploadTarget(value: String): io.github.gcbond.openhc.diagnostics.RemoteUpload.Target? =
+        io.github.gcbond.openhc.diagnostics.RemoteUpload.parse(value)
 
     private fun buildDiagnosticReport(includeUsb: Boolean = false): String {
         val sb = StringBuilder()
@@ -1326,8 +1476,20 @@ class MainActivity : AppCompatActivity() {
         }
         sb.appendLine("车机过电保护: 集线器 1-1 的 4 号口 = usb1，2 号口 = usb2，1 号口 = TBox（不对外）。过流前 3 次弹「USB过电保护」并关掉这个口的供电开关，")
         sb.appendLine("      点「确定」恢复；第 4 次起只关不弹，计数只在车机重启时清零——所以连弹三次后只供电、不认设备。")
-        sb.appendLine("      被屏蔽了不用重启：点本窗口的「恢复 USB 口」（断电 1.5 秒再上电），插着的手机会掉一次电重新认；没认出就拔下来等 3 秒再插。")
-        sb.appendLine("      过流后供电开关断着、又没认出设备时，应用会自动断电再上电（每次启动最多 3 次）。")
+        sb.appendLine("      被屏蔽了不用重启：点本窗口的「恢复 USB 口」，由轻到重：断电 1.5 秒再上电 → 复位集线器上的口 → 让内核重新探测集线器（认出就停）。")
+        sb.appendLine("      过流后供电开关断着、又没认出设备时，应用会自动做前两步（每次启动最多 3 次）和一次重新探测。")
+        // 直接问集线器（usbres）：口上有没有连接、内核启没启用、还报不报过流。dmesg 读不出来，这是唯一的内核侧证据。
+        run {
+            val hub = io.github.gcbond.openhc.platform.usb.E01UsbHub
+            val status = hub.status(this)
+            sb.appendLine("集线器 1-1 车主口的口状态（GetStatus，集线器自己报的；2 号口 = usb2，4 号口 = usb1）:")
+            if (status.isEmpty()) sb.appendLine("  读不到：${hub.selfTest(this).lines().firstOrNull() ?: "没有集线器小工具"}")
+            for (s in status) {
+                sb.appendLine(s.describe())
+                s.verdict()?.let { sb.appendLine("      → $it") }
+            }
+            sb.appendLine("  集线器接口绑在驱动上: ${hub.bound()?.let { if (it) "是" else "不是（刚重新探测过？）" } ?: "查不到"}")
+        }
         sb.appendLine("----- 仪表飞屏预检（DiPlay 的 cluster fly 移植过来要用，现在只看不发） -----")
         sb.append(flyPrecheck())
         val otgLog = E01RootShell.execute("dmesg | grep -i -e otg -e 'over current' -e overcurrent -e boost -e 'oc '")
@@ -1688,8 +1850,8 @@ class MainActivity : AppCompatActivity() {
         if (!e01Features()) return ""
         val tree = io.github.gcbond.openhc.platform.usb.E01UsbWatch.tree ?: return ""
         if (io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged().isNotEmpty()) return ""
-        return "\n（车机在 USB 口上什么都没认出来。如果刚才弹过「USB过电保护」，这个口被车机断过电，插着的设备要掉一次电才会重新认：" +
-            "点诊断页的「USB」→「恢复 USB 口」（断电 1.5 秒再上电），上电后 3 秒还没认出就把手机拔下来等 3 秒再插。不用重启车机。）"
+        return "\n（车机在 USB 口上什么都没认出来。如果刚才弹过「USB过电保护」，这个口被车机断过电：点诊断页的「USB」→「恢复 USB 口」，" +
+            "会由轻到重做断电再上电、复位端口、重新探测集线器，认出就停；最后按集线器说的给结论（是数据线没接上，还是内核放弃了这个口）。不用重启车机。）"
     }
 
     private fun stepText(step: Step?): String = when (step) {

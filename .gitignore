@@ -50,5 +50,7 @@ captures/
 /platform/src/main/kotlin/io/github/gcbond/openhc/platform/bluetooth/E01BtDialer.kt
 /platform/src/main/kotlin/io/github/gcbond/openhc/platform/bluetooth/E01BtDialProbe.kt
 __pycache__/
+# 电脑端诊断接收收到的文件（车主自己的诊断数据）
+/tools/diagrecv/received/
 # 本地详细说明（含不开源部分的实现）：只留在本机
 /LOCAL/

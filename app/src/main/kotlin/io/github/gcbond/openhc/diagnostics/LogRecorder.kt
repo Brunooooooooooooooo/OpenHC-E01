@@ -86,6 +86,9 @@ internal object LogRecorder {
         return listOf(File(d, PREVIOUS), File(d, CURRENT)).filter { it.isFile }
     }
 
+    /** 正在写的那个日志文件（「实时日志」从它的尾巴接着读）；还没开始记时为 null。 */
+    fun currentFile(): File? = dir?.let { File(it, CURRENT) }?.takeIf { it.isFile }
+
     /** 上次启动时读到的崩溃记录文件（没有就 null）。 */
     fun crashFile(): File? = dir?.let { File(it, CRASH) }?.takeIf { it.isFile && it.length() > 0 }
 

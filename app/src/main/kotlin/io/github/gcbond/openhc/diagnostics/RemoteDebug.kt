@@ -173,6 +173,12 @@ internal object RemoteDebug {
         return alt.trim()
     }
 
+    /** 只带 IPv4 地址的那些网卡（「传到电脑」窗口里给车主看：电脑要和哪个地址同一网段）。阻塞，放后台线程。 */
+    fun addressesBrief(): String {
+        val lines = runCatching { addresses() }.getOrDefault("").lines().map { it.trim() }.filter { Regex("\\d+\\.\\d+\\.\\d+\\.\\d+").containsMatchIn(it) }
+        return lines.joinToString(" | ").ifEmpty { "读不到" }
+    }
+
     /** 热点现在开没开、叫什么（反射 WifiManager，安卓 5.1）。 */
     fun hotspot(): String {
         return try {

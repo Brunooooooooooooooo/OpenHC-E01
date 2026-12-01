@@ -71,7 +71,7 @@ class OpenHcApp : Application() {
             val app = this@OpenHcApp
             if (!E01BtBridge.isE01(app)) return@thread
             // 盯着 USB 口的供电开关和设备树：车机弹「USB接口过电流」前后各记一笔，看出是插的那一下还是之后触发的。
-            io.github.gcbond.openhc.platform.usb.E01UsbWatch.start()
+            io.github.gcbond.openhc.platform.usb.E01UsbWatch.start(this@OpenHcApp)
             // 上一次进程没了（闪退、被收掉）时本应用开的热点还开着：先关掉，车机 WiFi 才能回来。
             if (io.github.gcbond.openhc.platform.wifi.LegacyHotspotCleanup.disableIfStartedByUs(app)) {
                 Log.i("OpenHC-E01Bt", "上次本应用开的热点还开着，已关掉")
