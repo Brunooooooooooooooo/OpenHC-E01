@@ -48,6 +48,7 @@ captures/
 /platform/src/main/kotlin/io/github/gcbond/openhc/platform/bluetooth/E01BtPhones.kt
 /platform/src/main/kotlin/io/github/gcbond/openhc/platform/bluetooth/E01BtBridge.kt
 /platform/src/main/kotlin/io/github/gcbond/openhc/platform/bluetooth/E01BtDialer.kt
+/platform/src/main/kotlin/io/github/gcbond/openhc/platform/bluetooth/E01BtDialProbe.kt
 __pycache__/
 # 本地详细说明（含不开源部分的实现）：只留在本机
 /LOCAL/

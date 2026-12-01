@@ -1201,6 +1201,9 @@ class WirelessController(
         ) { change -> runner.submit { bridge.sendAudioFocus(change) } }
         val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio)
         private val results = RunnerResults()
+
+        /** E01：车机拨手机的控制通道（看 [E01BtDialer.dialVerdict]：这次拨没拨通）。 */
+        var controlDialer: E01BtDialer? = null
         val executor = WirelessPlatformExecutor(
             openRfcomm = { name, uuid, events ->
                 val systemAdapter = adapter
@@ -1228,6 +1231,7 @@ class WirelessController(
                         gate = if (auth) null else ({ E01BtPhones.awaitDialable(app, address, E01BT_WAIT_PHONE_MS) { client.isClosed() } }),
                         retryBudgetMillis = if (auth) 6_000L else 20_000L,
                     )
+                    if (!auth) controlDialer = client
                     client
                 } else {
                     val byChannel = channel.takeUnless { DebugOverrides.forceRfcommSdp }
@@ -1336,7 +1340,14 @@ class WirelessController(
     private fun onWirelessEvent(current: Attempt, event: WirelessEvent) {
         Log.i(TAG, "[${current.id}] $event")
         // 结束原因按发生的先后记，不等调度线程排到。
-        if (event is WirelessEvent.Ended) current.causes.onSessionEnded(event.reason)
+        if (event is WirelessEvent.Ended) {
+            current.causes.onSessionEnded(event.reason)
+            // E01：车机这次拨手机拨没拨通，守护进程的日志里有结论（[E01BtDialer.dialVerdict]）；结束的时候明确写出来。
+            if (!lastEndByUser) current.controlDialer?.dialVerdict?.let { verdict ->
+                Log.w(TAG, "[${current.id}] 无线结束，车机拨手机的结论：$verdict。" +
+                    "鸿蒙 NEXT 手机不接车机拨入：无线要改成手机拨入（车机侧开蓝牙监听 + 广播）")
+            }
+        }
         post {
             if (current !== attempt || current.finished) return@post
             when (event) {

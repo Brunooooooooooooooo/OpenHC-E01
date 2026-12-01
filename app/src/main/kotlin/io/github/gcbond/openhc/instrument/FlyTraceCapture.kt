@@ -47,22 +47,52 @@ internal object FlyTraceCapture {
                 onWitness(PageWitness(PageProof.UNCONFIRMED))
                 return@thread
             }
-            var dump = filtered(sentAtWallMs)
-            var witness = resolve(dump)
-            if (witness.proof == PageProof.MISSING) {
-                try {
-                    Thread.sleep(RETRY_DELAY_MILLIS)
-                    dump = filtered(sentAtWallMs)
-                    witness = resolve(dump)
-                } catch (_: InterruptedException) {
-                    onWitness(PageWitness(PageProof.UNCONFIRMED))
-                    return@thread
+            try {
+                var dump = filtered(sentAtWallMs)
+                var witness = resolve(dump)
+                if (witness.proof == PageProof.MISSING) {
+                    try {
+                        Thread.sleep(RETRY_DELAY_MILLIS)
+                        dump = filtered(sentAtWallMs)
+                        witness = resolve(dump)
+                    } catch (_: InterruptedException) {
+                        onWitness(PageWitness(PageProof.UNCONFIRMED))
+                        return@thread
+                    }
                 }
+                FlyTrace.reportLines(which, dump).forEach { Log.i(TAG, it) }
+                onWitness(witness)
+            } catch (e: Throwable) {
+                // 抓不到也得留下痕迹（2026-12-01 实车：诊断页按了三次翻页，一条见证都没有，不知道是没抓还是没跑）。
+                Log.w(TAG, "fly.extra 抓 Extraservice 日志出错：${e.javaClass.simpleName}：${e.message}")
+                onWitness(PageWitness(PageProof.UNCONFIRMED))
             }
-            FlyTrace.reportLines(which, dump).forEach { Log.i(TAG, it) }
-            onWitness(witness)
         }
     }
+
+    /**
+     * 导航开 / 关广播发出后抄一份 Extraservice 的 logcat（广播之后记的行，最多 [RAW_MAX_LINES] 行），原样交给 [onLines]。
+     * 翻页之外的指令没有判定逻辑，看原文。
+     */
+    fun rawAfter(label: String, sentAtWallMs: Long, onLines: (List<String>) -> Unit) {
+        thread(name = "OpenHC-FlyTrace", isDaemon = true) {
+            try {
+                Thread.sleep(RAW_DELAY_MILLIS)
+                val dump = filtered(sentAtWallMs)
+                val rc = dump.first
+                val lines = if (rc == null) listOf("fly.extra $label 拿不到 root 通道，抄不到 Extraservice 的日志")
+                else dump.second.lines().filter { it.isNotBlank() }.take(RAW_MAX_LINES).map { "fly.extra $label ${brief(it)}" }
+                if (lines.isEmpty()) onLines(listOf("fly.extra $label 广播后 Extraservice 没有新日志（接收器没跑，或者它不记日志）"))
+                else onLines(lines)
+            } catch (e: Throwable) {
+                onLines(listOf("fly.extra $label 抄日志出错：${e.javaClass.simpleName}：${e.message}"))
+            }
+        }
+    }
+
+    /** 抓导航广播的日志：等得比翻页久一点，接收器可能要查东西。 */
+    const val RAW_DELAY_MILLIS = 600L
+    const val RAW_MAX_LINES = 12
 
     /** 没拿到 root 通道（别的车机、命令发不出）时说不准：按「没证实」处理，让仪表自己的 3 秒超时去判。 */
     private fun resolve(dump: Pair<Int?, String>): PageWitness {
@@ -79,4 +109,12 @@ internal object FlyTraceCapture {
     }
 
     private fun String.time(): String? = TIME.find(this)?.groupValues?.get(1)
+
+    /** `logcat -v threadtime` 的行只留「标签: 正文」，最多 [BRIEF_MAX_CHARS] 个字符。 */
+    private fun brief(line: String): String {
+        val body = line.trimStart().replace(Regex("^\\S+\\s+\\S+\\s+\\d+\\s+\\d+\\s+"), "").trimEnd()
+        return if (body.length > BRIEF_MAX_CHARS) body.take(BRIEF_MAX_CHARS) + "…" else body
+    }
+
+    private const val BRIEF_MAX_CHARS = 140
 }

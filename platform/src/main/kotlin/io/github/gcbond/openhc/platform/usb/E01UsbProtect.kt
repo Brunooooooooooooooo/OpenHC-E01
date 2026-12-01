@@ -104,6 +104,36 @@ object E01UsbProtect {
         return v != "0" && v != "off"
     }
 
+    /** 断电再上电：供电断掉多久。够手机 / 集线器掉电复位，又不至于让车主等太久。 */
+    const val CUT_MILLIS = 1_500L
+
+    /** 两个口都做一次「断电再上电」，结果按 [PORTS] 顺序。 */
+    fun cycleAllBestEffort(cutMillis: Long = CUT_MILLIS): List<Result> = PORTS.map { powerCycle(it, cutMillis) }
+
+    /**
+     * 真正的断电再上电：先发「关」（服务不答应就 root 写节点），等 [cutMillis]，再发「开」，最后读回开关的值。
+     *
+     * 2026-12-01 实车：过流后只发「开」、供电开关回到 on，插着的手机并不重新认出；11-30 那次是开关断→上电之后 1 秒手机就认出来了。
+     * 所以「恢复 USB 口」一律走这里：插着的设备掉一次电，内核才会当它重新插入去认。
+     */
+    fun powerCycle(port: Port, cutMillis: Long = CUT_MILLIS): Result {
+        val before = readPower(port)
+        val cut = setEnabled(port, false)
+        val cutHow = if (cut.success) "服务答应" else "服务没答应（${cut.detail}）；root 写 ${powerNode(port.action)} ${writePower(port, false).second.trim()}".trim()
+        Log.i(TAG, "${port.name}（${port.hubPort}）断电再上电：断（$cutHow）→ 等 $cutMillis 毫秒")
+        if (cutMillis > 0) try {
+            Thread.sleep(cutMillis)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        val on = setEnabled(port, true)
+        val after = readPower(port)
+        val onHow = if (on.success) "服务答应" else "服务没答应（${on.detail}）；root 写 ${powerNode(port.action)} ${writePower(port, true).second.trim()}".trim()
+        val ok = powered(after)
+        Log.i(TAG, "${port.name}（${port.hubPort}）上电：$onHow；供电开关 ${before ?: "?"} → ${after ?: "读不到"}")
+        return Result(port, ok, "断（$cutHow）→ 等 $cutMillis 毫秒 → 开（$onHow）；供电开关 ${before ?: "?"} → ${after ?: "读不到"}")
+    }
+
     fun setEnabled(port: Port, enable: Boolean): Result {
         val binder = E01RootShell.service()
         if (binder == null) {

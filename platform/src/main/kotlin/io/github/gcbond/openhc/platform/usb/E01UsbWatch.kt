@@ -40,6 +40,36 @@ object E01UsbWatch {
     @Volatile
     var paused: Boolean = false
 
+    /**
+     * 过流保护断了口、而且断完没认出设备时自动「断电再上电」（见 [E01UsbProtect.powerCycle]）。
+     * 2026-12-01 实车：过流后车主按「恢复 USB 口」，开关回到 on，插着的手机还是不认出——要掉一次电才重新认。
+     * 供电开关在手机正常接入的那一刻也会读到 off（11-30 17:50:07，认出来后整个会话一直是 off），所以光看开关不行，
+     * 要连着两轮都是 off、而且车主口上一个设备都没认出，才当过流处理。每次进程最多自动做 [MAX_AUTO_CYCLES] 次。
+     */
+    @Volatile
+    var autoRecover: Boolean = true
+
+    /** 这次进程里自动断电再上电做了几次。 */
+    @Volatile
+    var autoCycles: Int = 0
+        private set
+
+    /** 最近一次自动恢复的时刻（系统时间；0 表示没做过）。 */
+    @Volatile
+    var autoCycledAt: Long = 0L
+        private set
+
+    private const val MAX_AUTO_CYCLES = 3
+
+    /** 开关的读数里 usb1 / usb2 有没有 power off。 */
+    fun cutPorts(state: String): List<String> = listOfNotNull(
+        "usb1".takeIf { USB1_CUT.containsMatchIn(state) },
+        "usb2".takeIf { USB2_CUT.containsMatchIn(state) },
+    )
+
+    private val USB1_CUT = Regex("usb1\\(otg_peripheral\\)=\\S*(, )?power off")
+    private val USB2_CUT = Regex("usb2\\(host_peripheral\\)=\\S*(, )?power off")
+
     private val PLUGGED = Regex("^1-1\\.4(\\s|\\.)|^1-1\\.(2|4|5)\\.\\d")
 
     /**
@@ -54,6 +84,7 @@ object E01UsbWatch {
         Thread({
             var lastState: String? = null
             var lastTree: List<String>? = null
+            var cutRounds = 0
             while (true) {
                 try {
                     if (paused) {
@@ -78,6 +109,27 @@ object E01UsbWatch {
                     }
                     lastTree = tree
                     this.tree = tree
+
+                    // 过流自动恢复：连着两轮开关是 off、车主口上一个设备都没有，才算过流保护断的。
+                    val cut = cutPorts(state)
+                    if (cut.isEmpty() || paused || !autoRecover) {
+                        cutRounds = 0
+                    } else {
+                        cutRounds++
+                        val plugged = tree.filter { PLUGGED.containsMatchIn(it) }
+                        if (cutRounds >= 2 && plugged.isEmpty() && autoCycles < MAX_AUTO_CYCLES) {
+                            autoCycles++
+                            autoCycledAt = System.currentTimeMillis()
+                            Log.w(TAG, "车主口 ${cut.joinToString("/")} 的供电断着（第 $cutRounds 轮），一个设备都没认出：自动断电再上电（第 $autoCycles 次）")
+                            val results = E01UsbProtect.cycleAllBestEffort(E01UsbProtect.CUT_MILLIS)
+                            Log.i(TAG, "自动断电再上电：${results.joinToString { "${it.port.name}=${if (it.success) "上电了" else "没成（${it.detail}）"}" }}；再等 3 秒看认没认出")
+                            Thread.sleep(3_000L)
+                            lastState = null
+                            lastTree = null
+                            cutRounds = 0
+                            continue
+                        }
+                    }
                 } catch (e: RuntimeException) {
                     Log.w(TAG, "看 USB 状态出错：${e.javaClass.simpleName}：${e.message}")
                 }

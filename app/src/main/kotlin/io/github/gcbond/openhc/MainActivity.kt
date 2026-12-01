@@ -146,6 +146,11 @@ class MainActivity : AppCompatActivity() {
     private val daemonPoll = object : Runnable {
         override fun run() {
             refreshDaemonBanner()
+            // 启动那一次探测（DeviceInfo，要跑七八条 root 命令）多半在车机蓝牙服务连上之前就跑完了，读不到地址；
+            // E01 上原车蓝牙应用报的地址是异步到的，到了就补到界面上（2026-12-01 实车：主屏一直写着「未找到」，其实连的时候地址读到了）。
+            if (e01Features() && cachedBtAddress == null) {
+                io.github.gcbond.openhc.platform.bluetooth.E01BtPhones.localAddress?.let { updateBtAddressStatus(it) }
+            }
             window.decorView.postDelayed(this, 500)
         }
     }
@@ -585,13 +590,21 @@ class MainActivity : AppCompatActivity() {
             if (wide) textSize = 18f
             setOnClickListener { showUsbReport() }
         }
+        // E01：车机有网（TBox），网络调试（ADB over WiFi、root 命令台）不用每次靠 U 盘导出。2026-12-01 起只在 E01 上显示。
+        val diagNetBtn = Button(this).apply {
+            text = "网络调试"
+            if (wide) textSize = 18f
+            visibility = if (e01Features()) View.VISIBLE else View.GONE
+            setOnClickListener { showRemoteDebug() }
+        }
+        io.github.gcbond.openhc.diagnostics.RemoteDebug.attach(this)
         val diagBackBtn = Button(this).apply {
             text = getString(R.string.action_back)
             if (wide) textSize = 18f
             setOnClickListener { showScreen(Screen.HOME) }
         }
         diagBar.addView(diagTitleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagBackBtn)) {
+        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagNetBtn, diagBackBtn)) {
             b.setPadding(dp(16), 0, dp(16), 0)
             diagBar.addView(
                 b,
@@ -632,6 +645,33 @@ class MainActivity : AppCompatActivity() {
             diagFlyBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
         }
         diagRoot.addView(diagFlyBar)
+        // 「蓝牙拨号测试」一排（只在 E01 上显示）：让车机侧蓝牙组件按三种拨法各拨一次手机，看手机接不接（无线卡住的根因在这）。
+        if (e01Features()) {
+            val diagBtBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(2), 0, dp(4))
+            }
+            diagBtBar.addView(TextView(this).apply {
+                text = "蓝牙拨号测试（手机连着车机蓝牙时按，每次 8 秒）:"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 15f else 12f)
+                setTextColor(0xCCFFFFFF.toInt())
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            for ((label, selector) in listOf(
+                "拨 FE35" to io.github.gcbond.openhc.platform.bluetooth.E01BtDialer.SELECTOR_CONTROL,
+                "拨 0x1101" to io.github.gcbond.openhc.platform.bluetooth.E01BtDialer.SELECTOR_SERIAL_PORT,
+                "拨 FE36" to io.github.gcbond.openhc.platform.bluetooth.E01BtDialer.SELECTOR_AUTH,
+            )) {
+                val b = Button(this).apply {
+                    text = label
+                    textSize = if (wide) 14f else 11f
+                    setPadding(dp(10), 0, dp(10), 0)
+                    setOnClickListener { runDialProbe(selector) }
+                }
+                diagBtBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+            }
+            diagRoot.addView(diagBtBar)
+        }
         val diagScroll = ScrollView(this)
         diagScroll.addView(diagTextView)
         diagRoot.addView(diagScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -954,31 +994,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 把被车机过电保护屏蔽的两个 USB 口（usb1、usb2）放开，结果接着写在 USB 窗口里。
-     * 放开的是「口」，插着的集线器要拔掉再插一次车机才会重新认（和原车弹窗点「确定」一样）。
+     * 把被车机过电保护屏蔽的两个 USB 口（usb1、usb2）恢复：现在是「断电再上电」（[io.github.gcbond.openhc.platform.usb.E01UsbProtect.powerCycle]）。
+     * 2026-12-01 实车：过流后只发「开」、开关回到 on，插着的手机还是不认出（11-30 那次是开关断→上电之后 1 秒就认出来了），
+     * 所以一律让插着的设备掉一次电，内核才会当它重新插入去认。结果接着写在 USB 窗口里。
      */
     private fun restoreUsbPorts(text: TextView) {
+        if (usbRestoring) {
+            Toast.makeText(this, "正在恢复 USB 口，稍等…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        usbRestoring = true
+        text.append("\n\n----- 恢复 USB 口：断电 1.5 秒再上电，请稍等… -----\n")
         lifecycleScope.launch {
             val before = io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged()
             val results = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                io.github.gcbond.openhc.platform.usb.E01UsbProtect.enableAllBestEffort()
+                io.github.gcbond.openhc.platform.usb.E01UsbProtect.cycleAllBestEffort()
             }
+            // 上电后给内核几秒认设备，再看一眼车主口上认出了什么。
+            kotlinx.coroutines.delay(3_000L)
+            usbRestoring = false
+            val after = io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged()
             val clock = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
-            val sb = StringBuilder("\n\n----- 恢复 USB 口（").append(clock).append("） -----\n")
-            sb.appendLine("放开前车主口上认出的设备：${if (before.isEmpty()) "没有" else before.joinToString(" | ")}")
+            val sb = StringBuilder("----- 恢复 USB 口（").append(clock).append("） -----\n")
+            sb.appendLine("恢复前车主口上认出的设备：${if (before.isEmpty()) "没有" else before.joinToString(" | ")}")
             for (r in results) sb.appendLine("  ${r.port.name}（${r.port.hubPort}）：${r.detail}")
             if (results.all { it.success }) {
-                sb.appendLine("  两个口都放开了。把集线器拔掉，等 3 秒再插；车机认出来后这一行下面会出现 1-1.4 或 1-1.5.x。")
+                sb.appendLine("  两个口都上电了。")
             } else if (results.any { it.success }) {
-                sb.appendLine("  只放开了一部分（见上）。把集线器拔掉，等 3 秒再插，再点「刷新」看。")
+                sb.appendLine("  只恢复了一部分（见上）。")
             } else {
-                sb.appendLine("  没放开，只能重启车机。把这段发给开发者。")
+                sb.appendLine("  没恢复，只能重启车机。把这段发给开发者。")
             }
-            Log.i("OpenHC-Main", "恢复 USB 口：${results.joinToString { "${it.port.name}=${it.ok ?: "无应答"}" }}")
+            sb.appendLine("  上电 3 秒后车主口上认出的设备：${if (after.isEmpty()) "没有（手机插着的话现在应该认出来了；没有就拔下来，等 3 秒再插）" else after.joinToString(" | ")}")
+            Log.i("OpenHC-Main", "恢复 USB 口（断电再上电）：${results.joinToString { "${it.port.name}=${it.ok ?: "无应答"}" }}；之后认出 ${after.size} 个")
             if (usbDialog?.isShowing == true) text.append(sb)
-            else android.widget.Toast.makeText(this@MainActivity, "恢复 USB 口：${results.joinToString { "${it.port.name} ${if (it.success) "已放开" else "没放开"}" }}", android.widget.Toast.LENGTH_LONG).show()
+            else android.widget.Toast.makeText(this@MainActivity, "恢复 USB 口：${results.joinToString { "${it.port.name} ${if (it.success) "已上电" else "没恢复"}" }}${if (after.isEmpty()) "，还没认出手机：拔下来等 3 秒再插" else "，认出 ${after.size} 个设备"}", android.widget.Toast.LENGTH_LONG).show()
         }
     }
+
+    private var usbRestoring = false
 
     /**
      * 「U 盘弹窗」点下去先问一句：这一下会用 root 改车机的系统设置（停掉或恢复几个应用的 USB 入口），误触了不好往回找。
@@ -1023,6 +1077,104 @@ class MainActivity : AppCompatActivity() {
 
     private var usbDialog: android.app.AlertDialog? = null
 
+    /**
+     * 蓝牙拨号测试（诊断页，E01）：拿连着车机蓝牙的第一台手机，让车机侧蓝牙组件按 [selector] 拨它，8 秒后把结论写进界面和日志。
+     * 2026-12-01 实车的三次无线，从导出里看清是「没拨通」；这个按钮把三种拨法并排各试一次，下次导出就有对照。
+     */
+    private fun runDialProbe(selector: Int) {
+        lifecycleScope.launch {
+            val target = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                runCatching { io.github.gcbond.openhc.platform.bluetooth.E01BtPhones.snapshot() }.getOrDefault(emptyList())
+                    .firstOrNull { it.connected }?.address
+            }
+            if (target == null) {
+                Toast.makeText(this@MainActivity, "没有连着车机蓝牙的手机（电话或音乐连着才算）", android.widget.Toast.LENGTH_LONG).show()
+                return@launch
+            }
+            Toast.makeText(this@MainActivity, "正在拨 ${io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.selectorName(selector)}，等 8 秒…", android.widget.Toast.LENGTH_SHORT).show()
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.run(selector, target)
+            }
+            diagTextView.text = "----- 蓝牙拨号测试 ${android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())} -----\n$result\n\n" + diagTextView.text
+        }
+    }
+
+    private var netDialog: android.app.AlertDialog? = null
+
+    /** 网络调试（E01）：ADB over WiFi、信任电脑公钥、车机上的 root 命令台和实时系统日志。见 [io.github.gcbond.openhc.diagnostics.RemoteDebug]。 */
+    private fun showRemoteDebug() {
+        if (netDialog?.isShowing == true) return
+        val text = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            text = "正在查…"
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(text) }
+        val command = android.widget.EditText(this).apply {
+            hint = "root 命令（220 字节以内），如 dmesg | grep -i usb"
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(0x88FFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), 0, dp(8), dp(8))
+            addView(command, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(280)))
+        }
+        fun bg(work: () -> String, into: Boolean = true) {
+            lifecycleScope.launch {
+                val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { runCatching { work() }.getOrElse { "出错：${it.javaClass.simpleName}：${it.message}" } }
+                if (into && netDialog?.isShowing == true) text.text = out else if (netDialog?.isShowing == true) text.append("\n\n$out")
+            }
+        }
+        netDialog = android.app.AlertDialog.Builder(this)
+            .setTitle("网络调试（车机有网时用）")
+            .setView(column)
+            .apply {
+                setPositiveButton("刷新", null)
+                setNeutralButton("开 ADB 网络", null)
+            }
+            .setNegativeButton(getString(R.string.action_back), null)
+            .create()
+        fun decorate() {
+            Touch.decorate(netDialog!!.window!!.decorView)
+        }
+        netDialog?.apply {
+            setOnShowListener { d ->
+                (d as android.app.AlertDialog).getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener { bg({ io.github.gcbond.openhc.diagnostics.RemoteDebug.describe(io.github.gcbond.openhc.diagnostics.RemoteDebug.snapshot()) + "\n\n" + io.github.gcbond.openhc.diagnostics.RemoteDebug.hotspot() }) }
+                (d as android.app.AlertDialog).getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener { bg({ io.github.gcbond.openhc.diagnostics.RemoteDebug.enable() }) }
+                val bar = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                for ((label, work) in listOf<Pair<String, () -> String>>(
+                    "关 ADB 网络" to { io.github.gcbond.openhc.diagnostics.RemoteDebug.disable() },
+                    "信任电脑公钥" to { io.github.gcbond.openhc.diagnostics.RemoteDebug.installKeyFromUsb(this@MainActivity) },
+                    "系统日志" to { io.github.gcbond.openhc.diagnostics.RemoteDebug.logcatTail() },
+                    "内核日志" to { io.github.gcbond.openhc.diagnostics.RemoteDebug.runCommand("dmesg | grep -i -E 'usb|hub|over' | tail -n 60") },
+                    "执行命令" to { io.github.gcbond.openhc.diagnostics.RemoteDebug.runCommand(command.text?.toString().orEmpty()) },
+                )) {
+                    bar.addView(Button(this@MainActivity).apply {
+                        this.text = label
+                        textSize = 13f
+                        setPadding(dp(12), 0, dp(12), 0)
+                        setOnClickListener { bg(work, into = false) }
+                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+                }
+                column.addView(bar, 1)
+                decorate()
+            }
+            setOnDismissListener { netDialog = null }
+            show()
+        }
+        bg({ io.github.gcbond.openhc.diagnostics.RemoteDebug.describe(io.github.gcbond.openhc.diagnostics.RemoteDebug.snapshot()) + "\n\n" + io.github.gcbond.openhc.diagnostics.RemoteDebug.hotspot() })
+    }
+
     private fun buildDiagnosticReport(includeUsb: Boolean = false): String {
         val sb = StringBuilder()
         val s = controller.state.value
@@ -1055,9 +1207,12 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("（见下方日志：root 命令执行结果）")
         sb.appendLine()
         sb.appendLine("═══ 蓝牙地址 ═══")
-        sb.appendLine("探测结果: ${cachedBtAddress ?: "未找到（需要手填）"}")
+        // 启动时那一次探测常常读不到（车机蓝牙服务还没连上）；E01 上真正用的是原车蓝牙应用报的地址，两行都写出来。
+        sb.appendLine("启动时探测: ${cachedBtAddress ?: "当时没读到"}")
         sb.appendLine("手填地址: ${settings.manualBluetoothAddress ?: "无"}")
-        sb.appendLine("原车蓝牙应用报的车机地址: ${io.github.gcbond.openhc.platform.bluetooth.E01BtPhones.localAddress ?: "没问到"}")
+        val own = io.github.gcbond.openhc.platform.bluetooth.E01BtPhones.localAddress
+        sb.appendLine("原车蓝牙应用报的车机地址（E01 上连接时用的就是它）: ${own ?: "还没问到"}")
+        sb.appendLine("车机蓝牙地址的来源: ${if (own != null) "原车蓝牙应用 com.nforetek.bt 自动读到，不是写死的" else "还没读到；手填的才用「${settings.manualBluetoothAddress ?: "无"}」"}")
         sb.appendLine()
         sb.appendLine("═══ E01 车机蓝牙组件═══")
         sb.appendLine(io.github.gcbond.openhc.platform.bluetooth.E01BtBridge.report(this))
@@ -1171,7 +1326,8 @@ class MainActivity : AppCompatActivity() {
         }
         sb.appendLine("车机过电保护: 集线器 1-1 的 4 号口 = usb1，2 号口 = usb2，1 号口 = TBox（不对外）。过流前 3 次弹「USB过电保护」并关掉这个口的供电开关，")
         sb.appendLine("      点「确定」恢复；第 4 次起只关不弹，计数只在车机重启时清零——所以连弹三次后只供电、不认设备。")
-        sb.appendLine("      被屏蔽了不用重启：拔掉集线器，点本窗口的「恢复 USB 口」，等 3 秒再插。")
+        sb.appendLine("      被屏蔽了不用重启：点本窗口的「恢复 USB 口」（断电 1.5 秒再上电），插着的手机会掉一次电重新认；没认出就拔下来等 3 秒再插。")
+        sb.appendLine("      过流后供电开关断着、又没认出设备时，应用会自动断电再上电（每次启动最多 3 次）。")
         sb.appendLine("----- 仪表飞屏预检（DiPlay 的 cluster fly 移植过来要用，现在只看不发） -----")
         sb.append(flyPrecheck())
         val otgLog = E01RootShell.execute("dmesg | grep -i -e otg -e 'over current' -e overcurrent -e boost -e 'oc '")
@@ -1406,16 +1562,16 @@ class MainActivity : AppCompatActivity() {
         val system = cachedBtAddress
         val manual = settings.manualBluetoothAddress
         btAddressStatusText.text = when {
-            system != null -> "蓝牙地址：$system（自动探测）✓"
-            !manual.isNullOrBlank() -> "蓝牙地址：$manual（手填）"
-            btProbeDone -> "蓝牙地址：未找到 ⚠（请确保蓝牙已开）"
-            else -> "蓝牙地址：探测中…"
+            system != null -> "车机蓝牙地址：$system（原车蓝牙应用报的，自动读）"
+            !manual.isNullOrBlank() -> "车机蓝牙地址：$manual（手填）"
+            btProbeDone -> "车机蓝牙地址：等车机蓝牙服务…（手机连着车机蓝牙后自动读到，不用手填）"
+            else -> "车机蓝牙地址：探测中…"
         }
         if (::settingsBtInfo.isInitialized) {
             settingsBtInfo.text = when {
                 !manual.isNullOrBlank() -> "车机蓝牙地址: $manual（手动）"
-                system != null -> "车机蓝牙地址: $system（系统）"
-                btProbeDone -> "车机蓝牙地址: 未找到。请确保蓝牙已开后点无线开始"
+                system != null -> "车机蓝牙地址: $system（原车蓝牙应用报的）"
+                btProbeDone -> "车机蓝牙地址: 车机蓝牙服务还没报；连无线时自动读，不用手填"
                 else -> "车机蓝牙地址: 探测中…"
             }
         }
@@ -1532,8 +1688,8 @@ class MainActivity : AppCompatActivity() {
         if (!e01Features()) return ""
         val tree = io.github.gcbond.openhc.platform.usb.E01UsbWatch.tree ?: return ""
         if (io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged().isNotEmpty()) return ""
-        return "\n（车机在 USB 口上什么都没认出来。如果刚才连弹过三次「USB过电保护」，这个口已被车机屏蔽数据、只供电：" +
-            "拔掉集线器，点诊断页的「USB」→「恢复 USB 口」，等 3 秒再插。不用重启车机。）"
+        return "\n（车机在 USB 口上什么都没认出来。如果刚才弹过「USB过电保护」，这个口被车机断过电，插着的设备要掉一次电才会重新认：" +
+            "点诊断页的「USB」→「恢复 USB 口」（断电 1.5 秒再上电），上电后 3 秒还没认出就把手机拔下来等 3 秒再插。不用重启车机。）"
     }
 
     private fun stepText(step: Step?): String = when (step) {

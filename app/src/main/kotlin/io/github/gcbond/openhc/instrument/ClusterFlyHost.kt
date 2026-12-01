@@ -164,8 +164,19 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
             return
         }
         lastDebugAt = now
+        // 2026-12-01 实车：没有投屏时仪表那块屏上什么都没画，翻页成功也看不见。所以「飞到仪表」先把测试色块挂到仪表屏上。
+        if (command == FlyCommand.FLY_LEFT && controller == null) showTestCard()
         val ok = sendCommand(command)
         Log.i(TAG, "fly.debug ${command.name} $ok")
+        // 翻页到底出没出去、原车接不认普通应用的广播，只有 Extraservice 的 logcat 知道：每条广播后面都抄一次。
+        when (command) {
+            FlyCommand.FLY_LEFT, FlyCommand.FLY_RIGHT -> capturePageWitness(command == FlyCommand.FLY_LEFT)
+            FlyCommand.NAV_ON, FlyCommand.NAV_OFF -> FlyTraceCapture.rawAfter(if (command == FlyCommand.NAV_ON) "navon" else "navoff", navSentAtWallMs) {
+                lines -> mainHandler.post { lines.forEach { Log.i(TAG, it) } }
+            }
+            else -> Unit
+        }
+        if (command == FlyCommand.FLY_RIGHT) mainHandler.postDelayed({ dismissTestCard() }, TEST_CARD_CLOSE_DELAY_MILLIS)
         val what = when (command) {
             FlyCommand.NAV_ON -> "导航开（广播）"
             FlyCommand.NAV_MODE_ON -> "导航模式开（1900 + 1899）"
@@ -176,7 +187,81 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
             FlyCommand.NAV_OFF -> "导航关（广播）"
             FlyCommand.NAV_BACK -> "导航在后（1887）"
         }
-        toast("已发：$what（${if (ok) "发出去了" else "没发出去"}）。看仪表有没有反应，结果记在诊断日志里")
+        val extra = if (command == FlyCommand.FLY_LEFT) "。仪表上出现绿色色块 = 翻页成功；没出现看日志里的 fly.extra 行" else ""
+        toast("已发：$what（${if (ok) "发出去了" else "没发出去"}）$extra。结果记在诊断日志里")
+    }
+
+    /**
+     * 翻页的见证（Extraservice 的 logcat）：诊断页按的也抄，结果按 core 的 [FlyTrace] 判定写成 `fly.extra …` 行。
+     * 没有控制器（没投屏）时以前不抄，2026-12-01 实车按了三个翻页指令，导出里一条见证都没有。
+     */
+    private fun capturePageWitness(left: Boolean) {
+        val sentAt = pageSentAtWallMs
+        FlyTraceCapture.captureAfter(if (left) "left" else "right", sentAt) { witness ->
+            mainHandler.post {
+                controller?.let { return@post }
+                Log.i(TAG, "fly.debug 翻页见证 $witness（没投屏，仪表屏上没画面，翻过去也是空的）")
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 诊断：仪表测试色块
+
+    private var testCard: FlyTestPresentation? = null
+    private var testCardTicks = 0
+
+    /** 最近一条导航开 / 关广播发出时的系统时间。 */
+    @Volatile
+    private var navSentAtWallMs = 0L
+
+    /**
+     * 在仪表那块屏上挂一块测试色块（[FlyTestPresentation]），每秒改一次数字，[TEST_CARD_LIFETIME_MILLIS] 后自己收。
+     * 只用来回答一个问题：仪表到底能不能显示本应用画上去的东西。
+     */
+    private fun showTestCard() {
+        if (testCard != null) {
+            testCardTicks = 0
+            return
+        }
+        val manager = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val infos = if (manager == null) emptyList() else displayInfos()
+        val chosen = chooseClusterDisplay(infos)
+        val display = chosen?.let { c -> manager?.displays?.firstOrNull { it.displayId == c.id } }
+        if (display == null) {
+            Log.w(TAG, "fly.test 没有仪表那块屏（显示屏清单：${displayLines(infos, chosen).joinToString(" | ")}），测试画面挂不上")
+            toast("车机没有报出仪表那块屏，测试画面挂不上")
+            return
+        }
+        val card = FlyTestPresentation(activity, display)
+        try {
+            card.show()
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "fly.test 测试画面 show 失败 ${error.javaClass.simpleName}")
+            return
+        }
+        testCard = card
+        testCardTicks = 0
+        card.tick(0)
+        mainHandler.postDelayed(testCardTick, 1_000L)
+        mainHandler.postDelayed({ dismissTestCard() }, TEST_CARD_LIFETIME_MILLIS)
+        Log.i(TAG, "fly.test 已在仪表屏上（id=${display.displayId}）挂了测试色块，现在按「飞到仪表」看仪表有没有色块")
+    }
+
+    private val testCardTick = object : Runnable {
+        override fun run() {
+            val card = testCard ?: return
+            testCardTicks++
+            card.tick(testCardTicks)
+            mainHandler.postDelayed(this, 1_000L)
+        }
+    }
+
+    private fun dismissTestCard() {
+        val card = testCard ?: return
+        testCard = null
+        mainHandler.removeCallbacks(testCardTick)
+        runCatching { card.dismiss() }.onFailure { Log.w(TAG, "fly.test 测试画面 dismiss 失败 ${it.javaClass.simpleName}") }
+        Log.i(TAG, "fly.test 测试色块收了")
     }
 
     /** 投屏结束了（解码器没了之前调，见 [attachDecoder]）：仪表上还飞着就走关闭序列。 */
@@ -188,8 +273,11 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
         mainHandler.postDelayed({ fly.close() }, CLOSE_SETTLE_MILLIS)
     }
 
-    /** Activity 要没了：仪表上还飞着就收回来（连接本身归服务管，这里不动画面）。 */
-    fun close() = endFly()
+    /** Activity 要没了：仪表上还飞着就收回来（连接本身归服务管，这里不动画面）；测试色块也收。 */
+    fun close() {
+        endFly()
+        dismissTestCard()
+    }
 
     /** 给诊断页和导出文件：预检四样在不在、现在什么状态。任意线程（只读）。 */
     fun describe(): String {
@@ -275,6 +363,7 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
 
             FlyCommand.NAV_ON, FlyCommand.NAV_OFF -> {
                 val on = command == FlyCommand.NAV_ON
+                navSentAtWallMs = System.currentTimeMillis()
                 sendBroadcast(
                     Intent(ClusterFlySequencer.ACTION_NAV_STATE)
                         .setClassName(extras, ClusterFlySequencer.RECEIVER_NAV_STATE)
@@ -460,5 +549,11 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
 
         /** 关闭序列发完（两个 1 秒间隔）再多留一会儿，才让控制器作废排着的步骤。 */
         const val CLOSE_SETTLE_MILLIS = 5_000L
+
+        /** 诊断测试色块挂多久自己收。 */
+        const val TEST_CARD_LIFETIME_MILLIS = 60_000L
+
+        /** 「飞回中控」之后多久收测试色块（先让页翻回去，免得仪表上留着色块）。 */
+        const val TEST_CARD_CLOSE_DELAY_MILLIS = 2_500L
     }
 }
