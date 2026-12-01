@@ -1,0 +1,68 @@
+package io.github.gcbond.openhc.core.dmsdp
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+/**
+ * 车机与手机 HiCar App 之间的「车辆数据」消息：设备记录 module 1、type = DataType，数据是 JSON
+ * （华为《数据交互》：`HiCarAdapter::sendCarData(dataType, data)` / `CarListener::onDataReceive(deviceId, dataType, data)`）。
+ * 手机发来的 503 导航焦点、518 isUserDisconnect、519 isVoicePromptSupport 都走这里。
+ */
+object CarData {
+    const val MODULE: Long = 1L
+
+    /** 514：请求「AA」元数据授权。车机 → 手机，`{"RequestAAData": <位掩码>}`；手机回 `{"ResponseAAData":{"MEDIA":true,"CALL":false,"NAVIGATION":true}}`。 */
+    const val TYPE_AA_DATA_REQUEST = 514
+
+    /** 515：音频元数据。手机 → 车机，播放状态变了就发（前提是 514 拿到授权）。给仪表/HUD 显示用。 */
+    const val TYPE_AUDIO_METADATA = 515
+
+    /** 请求位掩码：媒体 | 通话 | 导航（线上见过的值是 7，三样一起要；只要媒体时手机怎么回还没实测）。 */
+    const val REQUEST_ALL = 7
+
+    fun requestAudioMetadata(mask: Int = REQUEST_ALL): ByteArray = "{\"RequestAAData\":$mask}".toByteArray(Charsets.UTF_8)
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    /**
+     * 解析 515 的 JSON（`{"MediaData":{"Name":…,"Artist":…,"TotalTime":…,"ElapsedTime":…,"AlbumName":…,"AlbumArtURL":…}}`，
+     * 文档表 1 还列了 `MediaDataResp`，是车机回的）。认不出时返回 null，原文留给诊断。
+     */
+    fun parseAudioMetadata(data: ByteArray): AudioMetadataInfo? = try {
+        val root = json.parseToJsonElement(String(data, Charsets.UTF_8)).jsonObject
+        val body = (root["MediaData"] as? JsonObject) ?: root
+        fun str(key: String) = (body[key] as? JsonPrimitive)?.contentOrNull
+        fun num(key: String) = (body[key] as? JsonPrimitive)?.let { if (it.isString) it.content.toDoubleOrNull() else it.doubleOrNull }
+        AudioMetadataInfo(
+            name = str("Name"),
+            artist = str("Artist"),
+            album = str("AlbumName"),
+            totalSeconds = num("TotalTime")?.toLong(),
+            elapsedSeconds = num("ElapsedTime")?.toLong(),
+            albumArtUrl = str("AlbumArtURL"),
+            status = body["Status"]?.jsonPrimitive?.contentOrNull ?: body["PlayStatus"]?.jsonPrimitive?.contentOrNull,
+        )
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** 一条音频元数据（515）。字段都按文档叫法；手机没给的为 null。 */
+data class AudioMetadataInfo(
+    val name: String?,
+    val artist: String?,
+    val album: String?,
+    val totalSeconds: Long?,
+    val elapsedSeconds: Long?,
+    val albumArtUrl: String?,
+    /** 文档说「音频的基础信息和状态」，状态字段叫什么没写；先把可能的名字抓出来。 */
+    val status: String?,
+) {
+    val title: String get() = name?.takeIf { it.isNotBlank() } ?: ""
+    val by: String get() = artist?.takeIf { it.isNotBlank() } ?: ""
+}

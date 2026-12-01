@@ -438,6 +438,16 @@ class ReceiverSession internal constructor(
         return session { out -> handleDmsdp(call(SessionLayer.DMSDP) { layer.sendAudioFocus(change) }, out) }
     }
 
+    /**
+     * 向手机请求音频元数据授权（车辆数据 514 `{"RequestAAData":7}`）：手机同意后播放状态一变就发 515（[SessionEvent.MediaInfoChanged]），
+     * 仪表音乐卡片的数据从这来。手机第一次会弹授权确认。设备会话没加密或已结束时返回空列表。
+     */
+    fun requestAudioMetadata(): List<SessionOutput> {
+        if (ended) return emptyList()
+        val layer = dmsdp ?: return emptyList()
+        return session { out -> handleDmsdp(call(SessionLayer.DMSDP) { layer.requestAudioMetadata() }, out) }
+    }
+
     // ---------------- nearby ----------------
 
     private fun handleNearby(outputs: List<NearbyOutput>, out: Out) {
@@ -605,6 +615,10 @@ class ReceiverSession internal constructor(
                     if (o.action == SERVICE_ACTION_PAUSE && o.serviceType == SERVICE_TYPE_DISPLAY) {
                         out.add(SessionEvent.ProjectionPaused)
                     }
+                }
+                is DmsdpEvent.AudioMetadata -> {
+                    diag(SessionLayer.DMSDP, o.toString(), out)
+                    o.metadata?.let { out.add(SessionEvent.MediaInfoChanged(it, String(o.data, Charsets.UTF_8))) }
                 }
                 is DmsdpEvent -> diag(SessionLayer.DMSDP, o.toString(), out)
             }

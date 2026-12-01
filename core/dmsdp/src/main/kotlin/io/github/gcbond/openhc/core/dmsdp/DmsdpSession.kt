@@ -297,6 +297,21 @@ class DmsdpSession(
     }
 
     /**
+     * 车机 → 手机的「车辆数据」（module 1，type = DataType，[CarData]）：对应 SDK 的 `HiCarAdapter::sendCarData`。
+     * 控制连接没加密或会话已结束时什么都不发。
+     */
+    fun sendCarData(type: Int, data: ByteArray): List<DmsdpOutput> {
+        if (failed || closed || controlState != ControlState.ENCRYPTED) return emptyList()
+        val out = Outputs()
+        sendRecord(CarData.MODULE, type, data, out)
+        return out.list
+    }
+
+    /** 向手机请求音频元数据授权（车辆数据 514），仪表音乐卡片的数据源；见 [CarData]。 */
+    fun requestAudioMetadata(): List<DmsdpOutput> =
+        sendCarData(CarData.TYPE_AA_DATA_REQUEST, CarData.requestAudioMetadata())
+
+    /**
      * 把车机这边的音频焦点变化告诉手机：设备消息 module 4，type 是 [CarAudioFocus.type]，数据是本机设备 ID（UTF-8）。
      * 没声明扬声器、控制连接不在加密状态、会话已经结束时什么都不发（返回空列表），不抛异常。
      */
@@ -557,6 +572,11 @@ class DmsdpSession(
                 )
                 if (!handled) out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
             }
+            // 514 的回复和 515 音频元数据：仪表音乐卡片的数据源（见 [CarData]）。
+            record.module == CarData.MODULE && record.type == CarData.TYPE_AA_DATA_REQUEST ->
+                out.event(DmsdpEvent.MetadataAuthReply(record.data))
+            record.module == CarData.MODULE && record.type == CarData.TYPE_AUDIO_METADATA ->
+                out.event(DmsdpEvent.AudioMetadata(record.data, CarData.parseAudioMetadata(record.data)))
             else -> out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
         }
     }

@@ -446,6 +446,13 @@ class WirelessController(
     }
 
     /** 投屏视图换算好的触摸（主线程）。回控就绪前不发；发送在协议线程上做，异常就地接住。 */
+    /** 向手机要音频元数据授权（同有线），诊断页手动再要时用。 */
+    fun requestAudioMetadata() {
+        val current = attempt ?: return
+        current.runner.submit { current.bridge.requestAudioMetadata() }
+        Log.i(TAG, "[${current.id}] 已向手机请求音频元数据授权（514）")
+    }
+
     fun sendInput(input: HiSightInput) {
         val current = inputTarget ?: return
         if (!current.inputReady) return
@@ -1178,6 +1185,9 @@ class WirelessController(
         /** 投屏开始过。 */
         var projected = false
 
+        /** 这次连接里向手机要过音频元数据授权没有（投屏一开始要一次）。 */
+        var mediaRequested = false
+
         /** 这次连的手机的蓝牙地址：主动回连时是拨的那台，扫码时手机经蓝牙连上来才知道；投屏开始后记进「连成功过的手机」。 */
         var phoneAddress: String? = reconnect?.address
 
@@ -1390,6 +1400,12 @@ class WirelessController(
                 current.phoneAddress?.let { address ->
                     if (wirelessPrefs.rememberPhone(address)) Log.i(TAG, "记下连成功的手机（${MacText.mask(address)}），之后会自动连它")
                 }
+                // 同有线：投屏一开始就向手机要一次音频元数据授权（仪表音乐卡片的数据源）。
+                if (!current.mediaRequested) {
+                    current.mediaRequested = true
+                    current.runner.submit { current.bridge.requestAudioMetadata() }
+                    Log.i(TAG, "[${current.id}] 投屏开始，向手机请求音频元数据授权（514 RequestAAData=7）；手机可能弹授权确认")
+                }
             }
             is SessionEvent.VideoNegotiated -> {
                 current.touchNegotiated = event.video.touchInput
@@ -1403,6 +1419,11 @@ class WirelessController(
             }
             is SessionEvent.DeviceSessionReady -> CarHome.onDeviceSessionReady()
             SessionEvent.ProjectionPaused -> CarHome.onProjectionPaused("无线 #${current.id}")
+            // 曲目信息 → 仪表音乐卡片（同有线）。
+            is SessionEvent.MediaInfoChanged -> io.github.gcbond.openhc.instrument.ClusterMediaFeed.onMediaInfo(event.info, "无线 #${current.id}")
+            is SessionEvent.Ended -> if (current.mediaRequested) {
+                io.github.gcbond.openhc.instrument.ClusterMediaFeed.onProjectionEnded("无线 #${current.id}")
+            }
             else -> Unit
         }
     }

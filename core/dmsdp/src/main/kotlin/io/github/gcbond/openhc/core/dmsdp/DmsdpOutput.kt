@@ -240,6 +240,18 @@ sealed class DmsdpEvent : DmsdpOutput {
         }
     }
 
+    /** 手机对 514（请求元数据授权）的回复：`{"ResponseAAData":{"MEDIA":true,"CALL":false,"NAVIGATION":true}}`。原文保留。 */
+    class MetadataAuthReply(val data: ByteArray) : DmsdpEvent() {
+        override fun toString() = "MetadataAuthReply(${String(data, Charsets.UTF_8).take(200)})"
+    }
+
+    /** 手机发来的 515 音频元数据（曲目、歌手、进度……给仪表显示）。[metadata] 认不出时为 null，原文在 [data]。 */
+    class AudioMetadata(val data: ByteArray, val metadata: AudioMetadataInfo?) : DmsdpEvent() {
+        override fun toString() = metadata?.let {
+            "AudioMetadata(${it.title} / ${it.by} / ${it.album ?: "-"} ${it.elapsedSeconds ?: "?"}/${it.totalSeconds ?: "?"}s 状态 ${it.status ?: "?"})"
+        } ?: "AudioMetadata(认不出：${String(data, Charsets.UTF_8).take(200)})"
+    }
+
     // ---------- 音频数据会话（详情经 [io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener] 交出）----------
 
     /** 手机对音频 SETUP 回了 200：数据会话已建立，手机随后应当连车机的数据端口。 */

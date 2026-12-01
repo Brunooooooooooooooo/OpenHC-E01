@@ -95,6 +95,9 @@ internal interface DmsdpLayer {
 
     /** 把车机这边的音频焦点变化告诉手机。 */
     fun sendAudioFocus(change: CarAudioFocus): List<DmsdpOutput> = emptyList()
+
+    /** 向手机请求音频元数据授权（车辆数据 514），仪表音乐卡片用。 */
+    fun requestAudioMetadata(): List<DmsdpOutput> = emptyList()
 }
 
 internal interface HiSightLayer {
@@ -151,6 +154,7 @@ internal class ProductionLayers(
             override fun sendMicAudio(data: ByteArray, offset: Int, length: Int, nowMillis: Long) =
                 session.sendMicAudio(data, offset, length, nowMillis)
             override fun sendAudioFocus(change: CarAudioFocus) = session.sendAudioFocus(change)
+            override fun requestAudioMetadata() = session.requestAudioMetadata()
         }
     }
 

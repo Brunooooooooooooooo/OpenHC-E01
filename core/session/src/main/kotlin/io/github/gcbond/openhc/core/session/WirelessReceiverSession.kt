@@ -465,6 +465,13 @@ class WirelessReceiverSession internal constructor(
         return w.sendAudioFocus(change).map { WirelessOutput.Common(it) }
     }
 
+    /** 请求音频元数据授权（同 [ReceiverSession.requestAudioMetadata]）；WiFi 阶段之前返回空列表。 */
+    fun requestAudioMetadata(): List<WirelessOutput> {
+        if (ended) return emptyList()
+        val w = wired ?: return emptyList()
+        return w.requestAudioMetadata().map { WirelessOutput.Common(it) }
+    }
+
     // ---------------- 蓝牙控制通道 ----------------
 
     private fun handleBluetooth(outputs: List<BluetoothOutput>, nowMillis: Long, out: Out) {

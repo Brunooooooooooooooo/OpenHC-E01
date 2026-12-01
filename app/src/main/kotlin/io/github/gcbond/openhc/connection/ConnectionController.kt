@@ -207,6 +207,13 @@ class ConnectionController(context: Context) {
         }
     }
 
+    /** 向手机要音频元数据（仪表音乐卡片的数据源，手机第一次会弹授权）；投屏开始后已经自动要过一次，这里是诊断页手动再要。 */
+    fun requestAudioMetadata() {
+        val current = attempt ?: return
+        current.runner.submit { current.session.requestAudioMetadata() }
+        Log.i(TAG, "[${current.id}] 已向手机请求音频元数据授权（514）")
+    }
+
     fun addHostListener(listener: HostListener) {
         hostListeners += listener
     }
@@ -429,6 +436,9 @@ class ConnectionController(context: Context) {
 
         @Volatile
         var inputReady = false
+
+        /** 这次连接里向手机要过音频元数据授权没有（投屏一开始要一次）。 */
+        var mediaRequested = false
     }
 
     /** 视频回调的转接：解码器要等协商出参数才建，建好前到的帧丢掉（第一帧总在 PLAY 之后）。 */
@@ -499,7 +509,18 @@ class ConnectionController(context: Context) {
             }
             is SessionEvent.DeviceSessionReady -> CarHome.onDeviceSessionReady()
             SessionEvent.ProjectionPaused -> CarHome.onProjectionPaused("有线 #${current.id}")
-            is SessionEvent.Ended -> if (current.tearingDown) maybeFinish(current) else teardown(current)
+            // 投屏一起来就向手机要一次音频元数据授权（514）：手机同意后播放状态一变就发 515。
+            is SessionEvent.VideoStarted -> if (!current.mediaRequested) {
+                current.mediaRequested = true
+                current.runner.submit { current.session.requestAudioMetadata() }
+                Log.i(TAG, "[${current.id}] 投屏开始，向手机请求音频元数据授权（514 RequestAAData=7）；手机可能弹授权确认")
+            }
+            // 曲目信息 → 仪表音乐卡片（设置里关着就只记日志）。
+            is SessionEvent.MediaInfoChanged -> io.github.gcbond.openhc.instrument.ClusterMediaFeed.onMediaInfo(event.info, "有线 #${current.id}")
+            is SessionEvent.Ended -> {
+                if (current.tearingDown) maybeFinish(current) else teardown(current)
+                if (current.mediaRequested) io.github.gcbond.openhc.instrument.ClusterMediaFeed.onProjectionEnded("有线 #${current.id}")
+            }
             else -> Unit
         }
     }

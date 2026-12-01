@@ -206,6 +206,14 @@ sealed class SessionEvent : SessionOutput {
         override fun toString() = "ProjectionPaused"
     }
 
+    /**
+     * 手机发来音频元数据（车辆数据 515：曲目、歌手、专辑、进度），给仪表音乐卡片用。
+     * 前提是车机先发过 [ReceiverSession.requestAudioMetadata] 并拿到用户授权。
+     */
+    class MediaInfoChanged(val info: io.github.gcbond.openhc.core.dmsdp.AudioMetadataInfo, val raw: String) : SessionEvent() {
+        override fun toString() = "MediaInfoChanged(${info.title} / ${info.by} / ${info.album ?: "-"} ${info.elapsedSeconds ?: "?"}/${info.totalSeconds ?: "?"}s 状态 ${info.status ?: "?"})"
+    }
+
     /** 不影响会话继续的信息：各层没处理的消息、被丢弃的数据、被忽略的请求等。[message] 可以直接写日志。 */
     class Diagnostic(val layer: SessionLayer, val message: String) : SessionEvent() {
         override fun toString() = "Diagnostic($layer: $message)"

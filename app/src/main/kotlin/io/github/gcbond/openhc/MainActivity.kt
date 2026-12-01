@@ -175,6 +175,9 @@ private lateinit var projectionPausedCard: LinearLayout
         super.onCreate(savedInstanceState)
         settings = AppSettings(this)
         fly = io.github.gcbond.openhc.instrument.ClusterFlyHost(this, settings)
+        // 仪表音乐卡片：手机送来的曲目 / 歌手写仪表（车机没东软仪表媒体服务时什么都不做）。
+        io.github.gcbond.openhc.instrument.ClusterMediaFeed.enabled = settings.clusterMedia
+        io.github.gcbond.openhc.instrument.ClusterMediaFeed.attach(applicationContext)
         val identity = IdentityLoader.load(this)
         // 导出的诊断文件里带上诊断页那一份现场报告（系统信息、root、蓝牙组件、连接状态）和 USB 那一节
         // （USB 在诊断页上不占地方、按按钮才看，导出文件里照带：有线要是又出问题，得有它对照）。
@@ -489,6 +492,20 @@ private lateinit var projectionPausedCard: LinearLayout
                 updateFlyButton()
             }
         }
+        // 仪表音乐卡片：手机送来的曲目 / 歌手写到仪表（东软仪表媒体服务）。默认开；车机没这个服务时按了也没事。下次投屏生效。
+        val clusterMediaToggle = Button(this).apply {
+            text = "仪表音乐卡片（曲目、歌手上仪表）: " + if (settings.clusterMedia) "开" else "关"
+            setOnClickListener {
+                settings.clusterMedia = !settings.clusterMedia
+                io.github.gcbond.openhc.instrument.ClusterMediaFeed.enabled = settings.clusterMedia
+                this.text = "仪表音乐卡片（曲目、歌手上仪表）: " + if (settings.clusterMedia) "开" else "关"
+                Toast.makeText(
+                    this@MainActivity,
+                    if (settings.clusterMedia) "已开：投屏后手机会弹一次「音频元数据」授权，同意后歌曲信息上仪表" else "已关：仪表不再显示歌曲信息",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
         // 「界面大小」：上游 OpenHC 0.2.2 就有的设置（声明给手机的 DPI 按百分比缩小），E01 版重写设置页时把入口丢了，
         // 一直是 100%。现在加回来——这就是 DiPlay 那个「CarPlay 界面缩放 75/85/100」的对应物，只影响投屏画面。
         val uiScaleToggle = Button(this).apply {
@@ -574,6 +591,7 @@ private lateinit var projectionPausedCard: LinearLayout
         settingsLayout.addView(fpsToggle)
         settingsLayout.addView(fullscreenToggle)
         settingsLayout.addView(clusterFlyToggle)
+        settingsLayout.addView(clusterMediaToggle)
         settingsLayout.addView(settingsBtInfo)
         settingsLayout.addView(btInput)
         settingsLayout.addView(btSave)
@@ -705,6 +723,17 @@ private lateinit var projectionPausedCard: LinearLayout
             setOnClickListener { fly.fullTest() }
         }
         diagRoot.addView(diagFlyFull, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
+        // 「请求曲目信息」：向手机要音频元数据授权（车辆数据 514）。投屏一开始会自动要一次，这里手动再要；手机同意后 515 一条一条来，
+        // 诊断日志里看「MetadataAuthReply」和「AudioMetadata(歌名 / 歌手 …)」。
+        val diagMedia = Button(this).apply {
+            text = "请求曲目信息（投屏中按；手机可能弹授权，看日志 AudioMetadata）"
+            textSize = if (wide) 14f else 11f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener {
+                if (projectionWireless) wireless.requestAudioMetadata() else controller.requestAudioMetadata()
+            }
+        }
+        diagRoot.addView(diagMedia, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
         // 「蓝牙拨号测试」一排（只在 E01 上显示）：让车机侧蓝牙组件按三种拨法各拨一次手机，看手机接不接（无线卡住的根因在这）。
         if (e01Features()) {
             val diagBtBar = LinearLayout(this).apply {

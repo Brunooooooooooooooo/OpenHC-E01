@@ -57,6 +57,14 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_CLUSTER_FLY, false)
         set(value) = prefs.edit { putBoolean(KEY_CLUSTER_FLY, value) }
 
+    /**
+     * 「仪表音乐卡片」：手机送来的曲目 / 歌手 / 专辑 / 播放状态写到车机仪表上（东软仪表媒体服务），默认开。
+     * 车机没有这个服务时什么都不做。手机第一次会弹「音频元数据」授权，不同意就没有曲目。
+     */
+    var clusterMedia: Boolean
+        get() = prefs.getBoolean(KEY_CLUSTER_MEDIA, true)
+        set(value) = prefs.edit { putBoolean(KEY_CLUSTER_MEDIA, value) }
+
     private companion object {
         const val FILE = "openhc-settings"
         const val KEY_FPS = "fps"
@@ -66,5 +74,6 @@ class AppSettings(context: Context) {
         const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
         const val KEY_FULL_SCREEN = "full_screen"
         const val KEY_CLUSTER_FLY = "cluster_fly"
+        const val KEY_CLUSTER_MEDIA = "cluster_media"
     }
 }
