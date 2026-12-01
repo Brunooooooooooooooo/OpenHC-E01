@@ -191,7 +191,11 @@ sealed class DmsdpEvent : DmsdpOutput {
         val serviceId: String,
         val service: JsonObject,
     ) : DmsdpEvent() {
-        override fun toString() = "ServiceStatusChanged(action=$action, serviceType=$serviceType)"
+        // 整个服务 JSON 带上（手机名打码）：202「暂停」到底带不带原因字段，诊断里要能看到。
+        override fun toString(): String {
+            val json = service.toString().replace(Regex("\"deviceName\":\"[^\"]*\""), "\"deviceName\":\"…\"")
+            return "ServiceStatusChanged(action=$action, serviceType=$serviceType, serviceId=$serviceId, $json)"
+        }
     }
 
     /** 断开类型通知（命令 105），不需要应答，也不代表连接已断。取值含义未确认。 */

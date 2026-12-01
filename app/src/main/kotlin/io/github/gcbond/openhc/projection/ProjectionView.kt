@@ -178,6 +178,8 @@ class ProjectionView @JvmOverloads constructor(
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
+        // 主页键、弹框、下拉栏都会走到这里；按主页键后手机暂停投屏的时间差要靠这行对（2026-12-01）。
+        android.util.Log.i("OpenHC-App", "投屏窗口${if (hasWindowFocus) "拿到焦点" else "失焦"}")
         if (hasWindowFocus) {
             // 弹框、下拉通知栏之后系统可能把栏放出来，拿回焦点时再藏一次。
             if (immersive) hideSystemBars()

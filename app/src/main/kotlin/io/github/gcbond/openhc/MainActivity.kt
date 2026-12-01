@@ -2219,8 +2219,16 @@ private lateinit var projectionPausedCard: LinearLayout
     }
 
     private fun sendProjectionInput(input: HiSightInput) {
+        // 回控发出去的东西记一笔（按键每次记，触摸 2 秒一条）：主页键那一瞬间我们到底给手机发了什么，诊断里要能对出来。
+        val now = android.os.SystemClock.uptimeMillis()
+        if (input !is HiSightInput.Touch || now - lastInputLoggedAt > 2_000L) {
+            lastInputLoggedAt = now
+            Log.i(TAG, "回控发出：$input")
+        }
         if (projectionWireless) wireless.sendInput(input) else controller.sendInput(input)
     }
+
+    private var lastInputLoggedAt = Long.MIN_VALUE
 
     private fun showScreen(screen: Screen) {
         currentScreen = screen
@@ -2281,8 +2289,27 @@ private lateinit var projectionPausedCard: LinearLayout
         }
     }
 
+    /** 生命周期那一行：带投屏状态和手机暂停标记，主页键 → 手机发 202 的时间差靠它对（2026-12-01 实车：按主页键后 1 秒内手机暂停了显示服务）。 */
+    private fun lifecycleLine(what: String) {
+        val wired = controller.state.value
+        val wireless = wireless.state.value
+        val phase = if (projectionWireless) wireless.phase.name else wired.phase.name
+        Log.i(TAG, "界面 $what（$phase，手机暂停投屏=${if (projectionWireless) wireless.projection.phonePausedProjection else wired.phonePausedProjection}）")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        lifecycleLine("onResume")
+    }
+
+    override fun onPause() {
+        lifecycleLine("onPause")
+        super.onPause()
+    }
+
     override fun onStart() {
         super.onStart()
+        lifecycleLine("onStart")
         wireless.onAppForeground()
         window.decorView.removeCallbacks(daemonPoll)
         window.decorView.post(daemonPoll)
@@ -2293,6 +2320,7 @@ private lateinit var projectionPausedCard: LinearLayout
     }
 
     override fun onStop() {
+        lifecycleLine("onStop")
         window.decorView.removeCallbacks(daemonPoll)
         dayNightUnregister?.invoke()
         dayNightUnregister = null
