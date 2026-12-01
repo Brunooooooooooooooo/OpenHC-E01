@@ -105,6 +105,9 @@
     <!-- 投屏页 -->
     <string name="projection_waiting_frame">正在等待手机画面…</string>
     <string name="projection_decoder_problem">解码器不可用：%1$s</string>
+    <string name="projection_paused_by_phone">手机暂停了投屏（在手机投屏界面点了「车机」图标，或直接操作了手机）。\n连接还在，但手机不再发画面。\n想继续：在手机上重新开始 HiCar；或者断开后重新连接（有线要拔线重插）。</string>
+    <string name="projection_paused_stop">断开连接</string>
+    <string name="projection_paused_home">回车机桌面</string>
 
     <!-- 设置 -->
     <string name="settings_title">设置</string>

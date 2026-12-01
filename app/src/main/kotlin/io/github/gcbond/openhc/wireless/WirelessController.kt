@@ -1427,6 +1427,12 @@ class WirelessController(
         override fun onDecoderUnavailable(detail: String) {
             post { if (attempt?.id == attemptId) apply(WirelessSignal.DecoderProblem(detail)) }
         }
+
+        override fun onStats(stats: io.github.gcbond.openhc.platform.media.VideoStats) {
+            // 手机暂停投屏后（界面在等它恢复）又开始来帧了：清掉「手机暂停了投屏」的提示。
+            if (stats.inputFps <= 0f) return
+            post { if (attempt?.id == attemptId && state.value.projection.phonePausedProjection) apply(WirelessSignal.FramesFlowing) }
+        }
     }
 
     /** 执行器意外退出（不会有 Ended 事件）时也要能收尾：另开一个线程等它结束。 */

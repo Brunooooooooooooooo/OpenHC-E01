@@ -36,6 +36,13 @@ class AudioTuning(
     val mediaStream: Int = AudioStreamChoice.AUTO,
     /** 导航播报那一路放到哪个声道（[AudioStreamChoice]）。 */
     val navigationStream: Int = AudioStreamChoice.AUTO,
+    /**
+     * 输出放空时要不要暂停音轨。默认暂停、攒够再 play（起播不受输出通道刚拉起来的影响）。
+     * E01（MTK，硬件缓冲约 180ms）上暂停会让硬件缓冲放空，再 play 时新写的 85ms 被一口气吸走，
+     * 「播放头位置」立刻追上写入位置，又判放空——导航播报被切成 50ms 一段（2026-12-01 实车）。
+     * 这种车上不暂停，音轨一直处于播放状态，空了就静音、来了就接着放，见 [AudioPlayer.checkStarved]。
+     */
+    val pauseOnStarve: Boolean = true,
 ) {
     init {
         require(startMillis > 0 && startMillis <= targetMillis && targetMillis <= maxMillis) { "要求 0 < 起播 ≤ 削峰目标 ≤ 上限" }
@@ -69,8 +76,27 @@ class AudioTuning(
      */
     fun withCushion(millis: Int): AudioTuning = AudioTuning(
         startMillis, targetMillis, maxMillis, trimHoldMillis, trimSpacingMillis, trimStepMillis, startWindowMillis,
-        trackMillis, extraDelayMillis, millis, lowLatency, mediaStream, navigationStream,
+        trackMillis, extraDelayMillis, millis, lowLatency, mediaStream, navigationStream, pauseOnStarve,
     )
+
+    /** 起播门槛至少 [millis]（削峰目标和硬上限跟着抬，保持 起播 ≤ 削峰目标 ≤ 上限）。用于导航这种一句话一顿的用途。 */
+    fun withStartAtLeast(millis: Int): AudioTuning {
+        val start = maxOf(startMillis, millis)
+        val target = maxOf(targetMillis, start)
+        val max = maxOf(maxMillis, target)
+        if (start == startMillis && target == targetMillis && max == maxMillis) return this
+        return AudioTuning(
+            start, target, max, trimHoldMillis, trimSpacingMillis, trimStepMillis, startWindowMillis,
+            trackMillis, extraDelayMillis, cushionMillis, lowLatency, mediaStream, navigationStream, pauseOnStarve,
+        )
+    }
+
+    /** 放空时不暂停音轨（见 [pauseOnStarve]）。 */
+    fun withoutPauseOnStarve(): AudioTuning =
+        if (!pauseOnStarve) this else AudioTuning(
+            startMillis, targetMillis, maxMillis, trimHoldMillis, trimSpacingMillis, trimStepMillis, startWindowMillis,
+            trackMillis, extraDelayMillis, cushionMillis, lowLatency, mediaStream, navigationStream, false,
+        )
 
     fun trimStepFrames(sampleRate: Int): Int = framesFor(sampleRate, trimStepMillis)
 
@@ -81,6 +107,7 @@ class AudioTuning(
     override fun toString() = "起播 ${startMillis + added}ms、削峰目标 ${targetMillis + added}ms、" +
         "上限 ${maxMillis + added}ms、音轨约 ${trackMillis}ms、声音延后 +${extraDelayMillis}ms、" +
         (if (cushionMillis > 0) "无线垫底 +${cushionMillis}ms、" else "") +
+        (if (pauseOnStarve) "" else "放空不暂停、") +
         "低延迟输出${if (lowLatency) "开" else "关"}、音乐声道 ${AudioStreamChoice.label(mediaStream)}、" +
         "导航声道 ${AudioStreamChoice.label(navigationStream)}"
 

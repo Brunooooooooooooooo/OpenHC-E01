@@ -153,6 +153,9 @@ sealed class WirelessSignal {
 
     data class DecoderProblem(val detail: String) : WirelessSignal()
 
+    /** 解码器这一阵又在收帧了：手机暂停投屏后又恢复了（见 [ConnectionSignal.FramesFlowing]）。 */
+    object FramesFlowing : WirelessSignal()
+
     /** 这次连接已彻底收尾。 */
     data class AttemptFinished(val cause: WirelessEndCause) : WirelessSignal()
 
@@ -250,6 +253,12 @@ object WirelessReducer {
 
         is WirelessSignal.DecoderProblem -> if (state.phase in ATTEMPT_PHASES) {
             state.copy(projection = ConnectionReducer.reduce(state.projection, ConnectionSignal.DecoderProblem(signal.detail)))
+        } else {
+            state
+        }
+
+        WirelessSignal.FramesFlowing -> if (state.phase in ATTEMPT_PHASES) {
+            state.copy(projection = ConnectionReducer.reduce(state.projection, ConnectionSignal.FramesFlowing))
         } else {
             state
         }

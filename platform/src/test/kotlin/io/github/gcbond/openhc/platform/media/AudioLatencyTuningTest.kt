@@ -13,6 +13,23 @@ class AudioLatencyTuningTest {
     // ---------------- 参数换算 ----------------
 
     @Test
+    fun e01VariantsKeepTheOrderAndCarryTheCushion() {
+        val base = AudioTuning()
+        assertTrue(base.pauseOnStarve)
+        val noPause = base.withCushion(300).withoutPauseOnStarve()
+        assertTrue(!noPause.pauseOnStarve)
+        assertEquals(80, noPause.startMillis, "起播门槛本身不变")
+        assertEquals(300, noPause.cushionMillis, "无线垫底还在")
+        assertEquals(18_240, noPause.startFrames(48_000), "起播时 80+300ms")
+        val nav = base.withStartAtLeast(200)
+        assertEquals(9600, nav.startFrames(48_000), "导航起播 200ms")
+        assertEquals(9600, nav.targetFrames(48_000), "削峰目标跟着抬到 200ms")
+        assertEquals(14_400, nav.maxFrames(48_000), "上限不变（已经够高）")
+        assertEquals(80, base.withStartAtLeast(50).startMillis, "比现有门槛低就不动")
+        assertTrue(nav.pauseOnStarve, "只改门槛，不改暂停策略")
+    }
+
+    @Test
     fun defaultTuningIsTheLowestBuffering() {
         val tuning = AudioTuning()
         assertEquals(3840, tuning.startFrames(48_000), "起播 80ms")

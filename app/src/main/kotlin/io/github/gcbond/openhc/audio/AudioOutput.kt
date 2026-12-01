@@ -313,7 +313,7 @@ internal class AudioOutput(
         val usage = usageOf(packet.route)
         val stream = Stream(key, usage)
         val cushioned = wireless && (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION)
-        stream.player = AudioPlayer(format, stream, if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS) else tuning, usage)
+        stream.player = AudioPlayer(format, stream, e01Tuning(if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS) else tuning, usage), usage)
         volumes[usage]?.let { stream.player.setVolume(it) }
         streams[key] = stream
         Log.i(
@@ -328,6 +328,20 @@ internal class AudioOutput(
         unsupportedSessions += stream.dataSessionId
         Log.w(TAG, "[$attemptId] 放不了这次的声音：$why")
         return null
+    }
+
+    /**
+     * E01 适配（2026-12-01 实车）：这台车 AudioTrack 最小缓冲 170ms、硬件再压约 180ms。按默认策略「放空就暂停音轨、
+     * 攒够 80ms 再 play」，暂停期间硬件缓冲放空，重新 play 后新写的 85ms 被一口气吸进硬件，「播放头位置」立刻追上
+     * 写入位置又判放空——一句导航被切成 50ms 一段、每秒暂停 5～10 次，几乎听不见（放空 200 多次/15 分钟）。
+     * 所以在 E01 上：各路放空都不暂停音轨（[AudioTuning.withoutPauseOnStarve]）；导航一句话一顿，起播门槛抬到
+     * [E01_NAVIGATION_START_MILLIS]，少放空。别的车机不变。
+     */
+    private fun e01Tuning(base: AudioTuning, usage: AudioUsage): AudioTuning {
+        if (io.github.gcbond.openhc.platform.bluetooth.E01BtBridge.knownE01() != true) return base
+        var t = base.withoutPauseOnStarve()
+        if (usage == AudioUsage.NAVIGATION) t = t.withStartAtLeast(E01_NAVIGATION_START_MILLIS)
+        return t
     }
 
     private fun stopSession(dataSessionId: String, why: String) {
@@ -350,6 +364,9 @@ internal class AudioOutput(
 
         /** 无线时音乐和导航多攒的毫秒数：车机扫描 WiFi 时投屏信道一次停 0.1～0.3 秒，留点余量。 */
         const val WIRELESS_CUSHION_MILLIS = 300
+
+        /** E01 上导航那一路的起播门槛（含放空后重新起播）：默认 80ms 在这台车上每句都放空。 */
+        const val E01_NAVIGATION_START_MILLIS = 200
 
         /** 控制连接上的声音这么久之内收到过，就算还在放。 */
         private const val CONTROL_AUDIO_ACTIVE_MS = 1_500L

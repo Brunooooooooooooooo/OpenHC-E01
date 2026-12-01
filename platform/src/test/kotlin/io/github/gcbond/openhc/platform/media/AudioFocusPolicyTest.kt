@@ -136,6 +136,21 @@ class AudioFocusPolicyTest {
     }
 
     @Test
+    fun aPhoneRequestLongAfterTheLastPromptIsNotReleasedAtOnce() {
+        val policy = AudioFocusPolicy(systemDucks = true)
+        policy.granted(policy.phoneRequested(nav, 0), 0)
+        policy.soundStarted(nav, 100)
+        policy.soundStopped(nav, 900)
+        assertEquals(listOf(Command.Abandon(nav)), policy.onTick(5_900), "手机一直没说放弃、也没有声音：到点放掉")
+        // 上一句放完很久（已过保留时间），手机又来要导航焦点：等待要从这次要的时刻算，不能一拿到就放掉。
+        assertEquals(listOf(Command.Request(nav, Gain.TRANSIENT_MAY_DUCK)), policy.phoneRequested(nav, 60_000))
+        assertEquals(emptyList(), policy.onTick(60_001), "刚要到，还没出声，不放")
+        assertEquals(60_000 + AudioFocusPolicy.TRANSIENT_WAIT_MILLIS, policy.nextDeadlineMillis)
+        assertEquals(emptyList(), policy.soundStarted(nav, 60_150), "已经在拿着，不再申请")
+        assertEquals(emptyList(), policy.onTick(65_000), "出声中不放")
+    }
+
+    @Test
     fun navigationWithoutPhoneMessagesFollowsItsSound() {
         val policy = AudioFocusPolicy(systemDucks = true)
         val first = policy.granted(policy.soundStarted(nav, 0), 0)

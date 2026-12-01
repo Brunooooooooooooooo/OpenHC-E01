@@ -143,6 +143,8 @@ class AudioPlayer(
     private var trackFrameBytes = 4
     private var framesWritten = 0L
     private var playing = false
+    /** 放空后音轨没暂停（[AudioTuning.pauseOnStarve] 为 false）时的「没在响」标记：下一块写入时报重新开始出声。 */
+    private var starvedWhilePlaying = false
     private var started = false
     private var dead = false
     private var decoder: MediaCodec? = null
@@ -297,6 +299,7 @@ class AudioPlayer(
         trackFrameBytes = frameBytes
         framesWritten = 0
         playing = false
+        starvedWhilePlaying = false
         latency = null
         applyVolume(true)
         emit(
@@ -350,16 +353,18 @@ class AudioPlayer(
     /** 写一段 16 位小端 PCM；没在放就先开始放（数据已经攒够了才会到这里）。 */
     private fun writePcm(data: ByteArray, offset: Int, length: Int) {
         val t = track ?: return
+        val resuming = !playing || starvedWhilePlaying
         if (!playing) {
             t.play()
             playing = true
-            val buffered = (queue.bufferedFrames + length / trackFrameBytes) * 1000 / trackRate
-            if (!started) {
-                started = true
-                emit(Event.Started(buffered))
-            } else {
-                emit(Event.Resumed(buffered))
-            }
+        }
+        starvedWhilePlaying = false
+        val buffered = (queue.bufferedFrames + length / trackFrameBytes) * 1000 / trackRate
+        if (!started) {
+            started = true
+            emit(Event.Started(buffered))
+        } else if (resuming) {
+            emit(Event.Resumed(buffered))
         }
         var done = 0
         while (done < length && !closed) {
@@ -388,15 +393,22 @@ class AudioPlayer(
         }
     }
 
-    /** 队列空了：AudioTrack 里也快放完时暂停，等重新攒够再放。 */
+    /**
+     * 队列空了：AudioTrack 里也快放完时算放空，重新攒够再放。默认顺手暂停音轨（[AudioTuning.pauseOnStarve]）；
+     * 硬件缓冲很深的车机（E01）不暂停，音轨保持播放、空着就静音，见 [AudioTuning.pauseOnStarve] 的说明。
+     */
     private fun checkStarved() {
         val t = track ?: return
-        if (!playing || queue.bufferedFrames > 0) return
+        if (!playing || starvedWhilePlaying || queue.bufferedFrames > 0) return
         val head = t.playbackHeadPosition.toLong() and UINT32
         val left = (framesWritten - head) and UINT32
         if (left > trackRate.toLong() * LOW_WATER_MILLIS / 1000) return
-        t.pause()
-        playing = false
+        if (tuning.pauseOnStarve) {
+            t.pause()
+            playing = false
+        } else {
+            starvedWhilePlaying = true
+        }
         queue.onStarved()
         emit(Event.Starved(queue.starvations))
     }
@@ -534,6 +546,7 @@ class AudioPlayer(
         val t = track ?: return
         track = null
         playing = false
+        starvedWhilePlaying = false
         try {
             t.pause()
             t.flush()

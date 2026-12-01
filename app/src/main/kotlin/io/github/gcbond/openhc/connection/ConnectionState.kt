@@ -162,6 +162,9 @@ sealed class ConnectionSignal {
     /** 解码器建不起来（没有能用的 H.264 解码器等），画面会一直黑着。 */
     data class DecoderProblem(val detail: String) : ConnectionSignal()
 
+    /** 解码器这一阵又在收帧了（统计窗口里输入帧率大于 0）：手机暂停投屏后又恢复了。 */
+    object FramesFlowing : ConnectionSignal()
+
     /**
      * 这次连接已彻底收尾。[replugRequired]：这次插入发过 carInfo；[keepConnecting]：用户还要连接，
      * 拔线重插后自动再来。
@@ -195,6 +198,11 @@ data class ConnectionUiState(
     val attempt: Int = 0,
     /** 用户要求保持连接：从开始到停止（含等拔线重插）都是 true。 */
     val active: Boolean = false,
+    /**
+     * 手机暂停了投屏显示服务（用户在手机投屏界面点了「车机」图标等）：连接还在，但手机不再发画面，
+     * 回到 OpenHC 的投屏页是黑的。界面要说明情况并给出口；手机恢复发画面（[ConnectionSignal.FramesFlowing]）就清掉。
+     */
+    val phonePausedProjection: Boolean = false,
 ) {
     /** 不输出连接码。 */
     override fun toString(): String =
@@ -241,6 +249,9 @@ object ConnectionReducer {
 
         is ConnectionSignal.DecoderProblem ->
             if (state.phase in ATTEMPT_PHASES) state.copy(decoderProblem = signal.detail) else state
+
+        ConnectionSignal.FramesFlowing ->
+            if (state.phonePausedProjection) state.copy(phonePausedProjection = false) else state
 
         is ConnectionSignal.AttemptFinished -> onFinished(state, signal)
     }
@@ -294,11 +305,12 @@ object ConnectionReducer {
                 phase = Phase.PROJECTING,
                 step = null,
                 firstFrame = true,
+                phonePausedProjection = false,
                 video = event.video?.let(VideoInfo::of) ?: state.video,
             )
             is SessionEvent.Diagnostic -> state
-            // 回车机桌面由界面层处理（CarHome），连接状态不变。
-            SessionEvent.ProjectionPaused -> state
+            // 回车机桌面由界面层处理（CarHome）；这里只记下「手机暂停了投屏」，投屏页据此给出说明和出口。
+            SessionEvent.ProjectionPaused -> state.copy(phonePausedProjection = true)
             is SessionEvent.Ended -> stopping(state)
         }
     }

@@ -26,6 +26,7 @@ import io.github.gcbond.openhc.core.session.VideoParameters
 import io.github.gcbond.openhc.input.MediaKeys
 import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.VideoDecoder
+import io.github.gcbond.openhc.platform.media.VideoStats
 import io.github.gcbond.openhc.platform.net.VpnConsent
 import io.github.gcbond.openhc.platform.usb.PhoneUsbMode
 import io.github.gcbond.openhc.platform.usb.UsbDescriber
@@ -472,6 +473,12 @@ class ConnectionController(context: Context) {
 
         override fun onDecoderUnavailable(detail: String) {
             post { if (attempt?.id == attemptId) apply(ConnectionSignal.DecoderProblem(detail)) }
+        }
+
+        override fun onStats(stats: VideoStats) {
+            // 手机暂停投屏后（界面在等它恢复）又开始来帧了：清掉「手机暂停了投屏」的提示。没暂停时什么都不做。
+            if (stats.inputFps <= 0f) return
+            post { if (attempt?.id == attemptId && state.value.phonePausedProjection) apply(ConnectionSignal.FramesFlowing) }
         }
     }
 

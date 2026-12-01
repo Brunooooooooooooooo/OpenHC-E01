@@ -117,6 +117,9 @@ class MainActivity : AppCompatActivity() {
     /** 投屏视图；仪表飞屏的宿主要把解码器、Surface 接到它上面（[io.github.gcbond.openhc.instrument.ClusterFlyHost]）。 */
     internal lateinit var projectionView: ProjectionView
     private lateinit var projectionWaitingText: TextView
+
+/** 投屏页上「手机暂停了投屏」的说明卡（手机点了「车机」图标后连接还在但不发画面，再进 OpenHC 是黑的）。 */
+private lateinit var projectionPausedCard: LinearLayout
     private lateinit var wiredStatusText: TextView
     private lateinit var wiredPinText: TextView
     private lateinit var wiredStartBtn: Button
@@ -392,6 +395,41 @@ class MainActivity : AppCompatActivity() {
         projLayout.addView(projectionView)
         projLayout.addView(projectionWaitingText, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ).apply { gravity = Gravity.CENTER })
+        // 手机暂停了投屏（点了投屏界面上的「车机」图标等）：连接还在、画面没了，回到这一页时说明情况并给出口。
+        // 手机又开始发画面就收起（ConnectionUiState.phonePausedProjection）。
+        val pausedText = TextView(this).apply {
+            text = getString(R.string.projection_paused_by_phone)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding(dp(20), dp(16), dp(20), dp(8))
+        }
+        val pausedStopBtn = Button(this).apply {
+            text = getString(R.string.projection_paused_stop)
+            setOnClickListener { if (projectionWireless) wireless.stop() else controller.stop() }
+        }
+        val pausedHomeBtn = Button(this).apply {
+            text = getString(R.string.projection_paused_home)
+            setOnClickListener { io.github.gcbond.openhc.connection.CarHome.goHome(this@MainActivity) }
+        }
+        Touch.minSize(pausedStopBtn, heightDp = 48)
+        Touch.minSize(pausedHomeBtn, heightDp = 48)
+        projectionPausedCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0xE6_101418.toInt())
+            visibility = View.GONE
+            addView(pausedText)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(4), dp(20), dp(16))
+                addView(pausedStopBtn)
+                addView(pausedHomeBtn)
+            })
+        }
+        projLayout.addView(projectionPausedCard, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply { gravity = Gravity.CENTER })
         projLayout.addView(flyButton, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1914,6 +1952,8 @@ class MainActivity : AppCompatActivity() {
         wiredStartBtn.visibility = if (active) View.GONE else View.VISIBLE
         wiredStopBtn.visibility = if (active) View.VISIBLE else View.GONE
         projectionWaitingText.visibility = if (state.phase == Phase.PROJECTING && !state.firstFrame) View.VISIBLE else View.GONE
+        // 手机暂停了投屏（连接还在、不发画面）：投屏页上给说明和出口，手机恢复发画面就收起。
+        projectionPausedCard.visibility = if (state.phase == Phase.PROJECTING && state.phonePausedProjection) View.VISIBLE else View.GONE
         if (state.phase == Phase.PROJECTING && state.videoWidth > 0) {
             projectionView.setVideoSize(state.videoWidth, state.videoHeight)
             fly.setVideoSize(state.videoWidth, state.videoHeight)
@@ -1957,6 +1997,12 @@ class MainActivity : AppCompatActivity() {
     private var qrShownKey: String? = null
 
     private fun updateWirelessState(state: WirelessUiState) {
+        // 无线投屏中手机暂停了投屏：同有线的说明卡（见 updateWiredState）。有线投屏时无线状态的变化不碰它。
+        if (state.phase == WirelessPhase.PROJECTING) {
+            projectionPausedCard.visibility = if (state.projection.phonePausedProjection) View.VISIBLE else View.GONE
+        } else if (projectionWireless) {
+            projectionPausedCard.visibility = View.GONE
+        }
         wirelessStatusText.text = wirelessPhaseText(state)
         wirelessPinText.apply {
             if (state.pinCode != null && state.phase == WirelessPhase.WAITING_FOR_SCAN) {

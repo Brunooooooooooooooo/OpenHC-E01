@@ -64,13 +64,25 @@ internal object CarHome {
                 Log.i(TAG, "（$label）手机暂停投屏（点了「车机」图标）：OpenHC 不在前台，不用处理")
                 return@post
             }
-            try {
-                front.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            if (goHome(front)) {
                 Log.i(TAG, "（$label）手机暂停投屏（点了「车机」图标）：回车机桌面，连接保持")
-            } catch (e: ActivityNotFoundException) {
-                Log.w(TAG, "（$label）回车机桌面失败：找不到桌面（${e.message}），改为把 OpenHC 退到后台")
+            } else {
+                Log.w(TAG, "（$label）回车机桌面失败，改为把 OpenHC 退到后台")
                 front.moveTaskToBack(true)
             }
+        }
+    }
+
+    /**
+     * 回车机桌面（从前台界面发标准「主屏幕」意图）。成功返回 true；找不到桌面返回 false，调用方自己退到后台。
+     * 投屏页「手机暂停了投屏」卡上的「回车机桌面」也走这里。
+     */
+    fun goHome(front: Activity): Boolean {
+        try {
+            front.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return true
+        } catch (e: ActivityNotFoundException) {
+            return false
         }
     }
 }
