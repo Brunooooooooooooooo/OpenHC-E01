@@ -1879,7 +1879,11 @@ private lateinit var projectionPausedCard: LinearLayout
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
                     controller.state.collect { state ->
-                        if (!projectionWireless) updateWiredState(state)
+                        if (!projectionWireless) {
+                            updateWiredState(state)
+                            // 走着 GL 镜像时解码器出不来画面：这次投屏退回解码器直出，别让画面一直黑着。
+                            state.decoderProblem?.let { if (fly.mirrored) fly.abandonMirror(it) }
+                        }
                         // 连接进行中（等手机 → 投屏 → 收尾）不许 USB 巡检做自动恢复；IDLE / 等重插时才放开。见 E01UsbWatch.connectionBusy。
                         io.github.gcbond.openhc.platform.usb.E01UsbWatch.connectionBusy =
                             !projectionWireless && state.phase != Phase.IDLE && state.phase != Phase.REPLUG_REQUIRED
@@ -1901,6 +1905,7 @@ private lateinit var projectionPausedCard: LinearLayout
                     wireless.state.collect { wState ->
                         updateWirelessState(wState)
                         if (wState.phase == WirelessPhase.PROJECTING) {
+                            wState.projection.decoderProblem?.let { if (fly.mirrored) fly.abandonMirror(it) }
                             projectionWireless = true
                             fly.attachDecoder(wireless.decoder.value)
                             if (currentScreen != Screen.PROJECTION) showScreen(Screen.PROJECTION)

@@ -145,7 +145,10 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
     fun toggle() {
         val fly = controller
         if (fly == null) {
-            toast("还没进入投屏，仪表不会换页")
+            toast(
+                if (mirrorDecoder != null && mirrorRefused) "这台车上画面镜像建不起来（或已退回直出），仪表飞屏用不了，原因看诊断日志"
+                else "还没进入投屏，仪表不会换页",
+            )
             return
         }
         val wasBusy = fly.phase != FlyPhase.IDLE
@@ -406,7 +409,21 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
         return when (command) {
             FlyCommand.NAV_MODE_ON, FlyCommand.NAV_MODE_OFF -> {
                 val on = command == FlyCommand.NAV_MODE_ON
-                val ok = ClusterFlyMcu.send1900(on)
+                // 2026-12-01 傍晚实车：一键测试里第一条「1900 开」RpcService 回了 0，后面几条都是 1；DiPlay 把这当失败放弃。
+                // 这里补两次（间隔 150ms），还不成才算不成。
+                var ok = ClusterFlyMcu.send1900(on)
+                var tries = 1
+                while (!ok && tries < 3) {
+                    try {
+                        Thread.sleep(NAV_MODE_RETRY_MILLIS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    ok = ClusterFlyMcu.send1900(on)
+                    tries++
+                }
+                if (tries > 1) Log.i(TAG, "fly.mcu 1900 ${if (on) "on" else "off"} 第 $tries 次才${if (ok) "成" else "没成"}")
                 Log.i(TAG, ClusterFlyLog.mcu1900(on, ok))
                 val ok1899 = ClusterFlyMcu.send1899Batch(on)
                 Log.i(TAG, ClusterFlyLog.mcu1899(on, ok1899))
@@ -589,6 +606,19 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
         attachDecoder(decoder)
     }
 
+    /**
+     * 解码器在镜像的纹理上出不了画面（建不起来、出错；界面从连接状态的 decoderProblem 看出来）：这次投屏退回解码器直出，
+     * 下一个关键帧在 SurfaceView 上重新起解码器。界面线程。没走镜像时什么都不做。
+     */
+    fun abandonMirror(reason: String) {
+        if (mirror == null) return
+        Log.w(TAG, "飞屏：GL 镜像上画面出不来（$reason），这次投屏退回解码器直出")
+        mirrorRefused = true
+        val decoder = mirrorDecoder
+        detachFromMirror()
+        attachDecoder(decoder)
+    }
+
     private fun detachFromMirror() {
         val old = mirrorDecoder ?: return
         val fly = controller
@@ -614,5 +644,8 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
 
         /** 「飞回中控」之后多久收测试色块（先让页翻回去，免得仪表上留着色块）。 */
         const val TEST_CARD_CLOSE_DELAY_MILLIS = 2_500L
+
+        /** 1900 被 RpcService 拒了，隔多久再写一次（见 [sendCommand]）。 */
+        const val NAV_MODE_RETRY_MILLIS = 150L
     }
 }

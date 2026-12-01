@@ -48,6 +48,13 @@ class ClusterMirror(private val log: (String) -> Unit) {
     private class Window(val surface: EGLSurface, var width: Int, var height: Int, var failures: Int = 0)
 
     private val thread = object : HandlerThread("OpenHC-ClusterMirror", Process.THREAD_PRIORITY_DISPLAY) {}
+
+    init {
+        // 线程要起来 Looper 才有。之前没起线程就拿 Looper 建 Handler，在这台车（安卓 5.1）上直接抛异常、被吞成
+        // 「GL 镜像建不起来」——12-01 实车每次投屏都退回直出、「仪表」按钮永远说「还没进入投屏」，根子就在这一行没写。
+        thread.start()
+    }
+
     private val handler by lazy { Handler(thread.looper) }
 
     @Volatile
