@@ -98,7 +98,16 @@ internal interface DmsdpLayer {
 
     /** 向手机请求音频元数据授权（车辆数据 514），仪表音乐卡片用。 */
     fun requestAudioMetadata(): List<DmsdpOutput> = emptyList()
+
+    /** 车机 → 手机改显示服务状态（设备命令 103；[DISPLAY_ACTION_PAUSE] 暂停、[DISPLAY_ACTION_RESUME] 恢复），见 [DmsdpSession.setDisplayServiceStatus]。 */
+    fun setDisplayServiceStatus(action: Int): List<DmsdpOutput> = emptyList()
 }
+
+/** 显示服务「暂停」（华为 SDK 的 HICAR_DEVICE_SERVICE_PAUSE）。 */
+const val DISPLAY_ACTION_PAUSE = 202
+
+/** 显示服务「恢复」（华为 SDK 的 HICAR_DEVICE_SERVICE_RESUME）。 */
+const val DISPLAY_ACTION_RESUME = 203
 
 internal interface HiSightLayer {
     fun start(): List<HiSightOutput>
@@ -155,6 +164,7 @@ internal class ProductionLayers(
                 session.sendMicAudio(data, offset, length, nowMillis)
             override fun sendAudioFocus(change: CarAudioFocus) = session.sendAudioFocus(change)
             override fun requestAudioMetadata() = session.requestAudioMetadata()
+            override fun setDisplayServiceStatus(action: Int) = session.setDisplayServiceStatus(action)
         }
     }
 

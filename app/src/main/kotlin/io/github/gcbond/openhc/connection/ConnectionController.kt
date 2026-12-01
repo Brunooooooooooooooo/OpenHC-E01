@@ -214,6 +214,16 @@ class ConnectionController(context: Context) {
         Log.i(TAG, "[${current.id}] 已向手机请求音频元数据授权（514）")
     }
 
+    /**
+     * 车机 → 手机改显示服务状态：[io.github.gcbond.openhc.core.session.DISPLAY_ACTION_PAUSE]（界面退到后台）/
+     * [io.github.gcbond.openhc.core.session.DISPLAY_ACTION_RESUME]（回到前台而手机暂停着）。格式有文档依据，手机认不认要实车看。
+     */
+    fun setProjectionAction(action: Int, why: String) {
+        val current = attempt ?: return
+        current.runner.submit { current.session.setDisplayServiceStatus(action) }
+        Log.i(TAG, "[${current.id}] 显示服务状态 → 手机：$action（$why）")
+    }
+
     fun addHostListener(listener: HostListener) {
         hostListeners += listener
     }

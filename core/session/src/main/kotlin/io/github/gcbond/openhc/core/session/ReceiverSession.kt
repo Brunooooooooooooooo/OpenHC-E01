@@ -448,6 +448,13 @@ class ReceiverSession internal constructor(
         return session { out -> handleDmsdp(call(SessionLayer.DMSDP) { layer.requestAudioMetadata() }, out) }
     }
 
+    /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复），见 [DmsdpSession.setDisplayServiceStatus]。设备会话没加密或已结束时返回空列表。 */
+    fun setDisplayServiceStatus(action: Int): List<SessionOutput> {
+        if (ended) return emptyList()
+        val layer = dmsdp ?: return emptyList()
+        return session { out -> handleDmsdp(call(SessionLayer.DMSDP) { layer.setDisplayServiceStatus(action) }, out) }
+    }
+
     // ---------------- nearby ----------------
 
     private fun handleNearby(outputs: List<NearbyOutput>, out: Out) {

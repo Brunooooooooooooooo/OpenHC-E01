@@ -1,6 +1,7 @@
 package io.github.gcbond.openhc.core.dmsdp
 
 import io.github.gcbond.openhc.core.common.MalformedMessageException
+import io.github.gcbond.openhc.core.common.codec.JsonCodec
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
 import io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus
 import io.github.gcbond.openhc.core.dmsdp.audio.MicStreamListener
@@ -310,6 +311,23 @@ class DmsdpSession(
     /** 向手机请求音频元数据授权（车辆数据 514），仪表音乐卡片的数据源；见 [CarData]。 */
     fun requestAudioMetadata(): List<DmsdpOutput> =
         sendCarData(CarData.TYPE_AA_DATA_REQUEST, CarData.requestAudioMetadata())
+
+    /**
+     * 车机 → 手机的「显示服务状态」（设备模块命令 103，和手机发来的是同一种记录）。
+     * 华为 SDK 文档《处理视频焦点切换》：202 = `HICAR_DEVICE_SERVICE_PAUSE`（暂停投屏）、203 = `HICAR_DEVICE_SERVICE_RESUME`（恢复投屏），
+     * 车机在后台收到来电 / 语音唤醒的 203 时应回到前台。这里按对称的格式发：4 字节动作 + 本机显示服务的 JSON。
+     * 车机退到后台时发 202、回到前台且手机暂停着时发 203，是目前唯一有文档依据的「让手机恢复发画面」的路。
+     */
+    fun setDisplayServiceStatus(action: Int): List<DmsdpOutput> {
+        if (failed || closed || controlState != ControlState.ENCRYPTED) return emptyList()
+        val service = devices.localServices().firstOrNull { it.serviceType == DmsdpConfig.SERVICE_TYPE_DISPLAY } ?: return emptyList()
+        val out = Outputs()
+        val actionBytes = byteArrayOf((action ushr 24).toByte(), (action ushr 16).toByte(), (action ushr 8).toByte(), action.toByte())
+        val body = Ea.encode(DeviceMessageHandler.CMD_SERVICE_STATUS) + actionBytes +
+            JsonCodec.encodeToUtf8(devices.serviceObject(service))
+        sendRecord(DeviceMessageHandler.MODULE_DEVICE, DeviceMessageHandler.TYPE_DEVICE_DATA, body, out)
+        return out.list
+    }
 
     /**
      * 把车机这边的音频焦点变化告诉手机：设备消息 module 4，type 是 [CarAudioFocus.type]，数据是本机设备 ID（UTF-8）。

@@ -472,6 +472,13 @@ class WirelessReceiverSession internal constructor(
         return w.requestAudioMetadata().map { WirelessOutput.Common(it) }
     }
 
+    /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复，同 [ReceiverSession.setDisplayServiceStatus]）；WiFi 阶段之前返回空列表。 */
+    fun setDisplayServiceStatus(action: Int): List<WirelessOutput> {
+        if (ended) return emptyList()
+        val w = wired ?: return emptyList()
+        return w.setDisplayServiceStatus(action).map { WirelessOutput.Common(it) }
+    }
+
     // ---------------- 蓝牙控制通道 ----------------
 
     private fun handleBluetooth(outputs: List<BluetoothOutput>, nowMillis: Long, out: Out) {

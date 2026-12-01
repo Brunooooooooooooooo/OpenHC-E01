@@ -453,6 +453,13 @@ class WirelessController(
         Log.i(TAG, "[${current.id}] 已向手机请求音频元数据授权（514）")
     }
 
+    /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复，同有线）。 */
+    fun setProjectionAction(action: Int, why: String) {
+        val current = attempt ?: return
+        current.runner.submit { current.bridge.setDisplayServiceStatus(action) }
+        Log.i(TAG, "[${current.id}] 显示服务状态 → 手机：$action（$why）")
+    }
+
     fun sendInput(input: HiSightInput) {
         val current = inputTarget ?: return
         if (!current.inputReady) return

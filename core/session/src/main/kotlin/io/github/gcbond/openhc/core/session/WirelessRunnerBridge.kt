@@ -88,6 +88,9 @@ class WirelessRunnerBridge(
     /** 请求音频元数据授权，见 [WirelessReceiverSession.requestAudioMetadata]；在协议线程上调用。 */
     fun requestAudioMetadata(): List<SessionOutput> = route(session.requestAudioMetadata())
 
+    /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复）；在协议线程上调用。 */
+    fun setDisplayServiceStatus(action: Int): List<SessionOutput> = route(session.setDisplayServiceStatus(action))
+
     private fun route(outputs: List<WirelessOutput>): List<SessionOutput> {
         backlog.addAll(outputs)
         return if (drainScheduled) emptyList() else drain()

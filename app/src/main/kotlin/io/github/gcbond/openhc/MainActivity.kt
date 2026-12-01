@@ -415,6 +415,12 @@ private lateinit var projectionPausedCard: LinearLayout
             text = getString(R.string.projection_paused_home)
             setOnClickListener { io.github.gcbond.openhc.connection.CarHome.goHome(this@MainActivity) }
         }
+        // 「让手机继续」：再发一次 203（回到前台时已经自动发过一次）；手机理了画面就回来，卡片自己收起。
+        val pausedResumeBtn = Button(this).apply {
+            text = getString(R.string.projection_paused_resume)
+            setOnClickListener { setProjectionAction(io.github.gcbond.openhc.core.session.DISPLAY_ACTION_RESUME, "说明卡上按了「让手机继续」") }
+        }
+        Touch.minSize(pausedResumeBtn, heightDp = 48)
         Touch.minSize(pausedStopBtn, heightDp = 48)
         Touch.minSize(pausedHomeBtn, heightDp = 48)
         projectionPausedCard = LinearLayout(this).apply {
@@ -427,6 +433,7 @@ private lateinit var projectionPausedCard: LinearLayout
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
                 setPadding(dp(20), dp(4), dp(20), dp(16))
+                addView(pausedResumeBtn)
                 addView(pausedStopBtn)
                 addView(pausedHomeBtn)
             })
@@ -2329,11 +2336,27 @@ private lateinit var projectionPausedCard: LinearLayout
     override fun onResume() {
         super.onResume()
         lifecycleLine("onResume")
+        // 回到前台而手机还暂停着投屏（主页键回来那种）：按 SDK 文档的 203「恢复」让手机接着发画面。手机不理就还是说明卡。
+        if (phonePausedProjection()) setProjectionAction(io.github.gcbond.openhc.core.session.DISPLAY_ACTION_RESUME, "回到前台，手机暂停着投屏")
     }
 
     override fun onPause() {
         lifecycleLine("onPause")
+        // 不在这里给手机发 202「暂停」：12-01 实车是手机自己先暂停的，而且 203 手机认不认还没实车验证——
+        // 弹个对话框就 onPause，要是发了 202 而 203 不灵，投屏就被我们自己按停了。
         super.onPause()
+    }
+
+    /** 手机是否暂停着投屏（有线/无线哪条在投屏看哪条）。 */
+    private fun phonePausedProjection(): Boolean {
+        val wired = controller.state.value
+        val wireless = wireless.state.value
+        return if (projectionWireless) wireless.phase == WirelessPhase.PROJECTING && wireless.projection.phonePausedProjection
+        else wired.phase == Phase.PROJECTING && wired.phonePausedProjection
+    }
+
+    private fun setProjectionAction(action: Int, why: String) {
+        if (projectionWireless) wireless.setProjectionAction(action, why) else controller.setProjectionAction(action, why)
     }
 
     override fun onStart() {
