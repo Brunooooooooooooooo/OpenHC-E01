@@ -205,6 +205,65 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
         }
     }
 
+    /**
+     * 诊断页「一键飞屏测试」（不用投屏）。2026-12-01 实车：七个指令一条一条按，仪表没反应、也没色块。
+     * 单按「飞到仪表」时车机的导航标志还是关的，Extraservice 的三指接收器不会翻页；DiPlay 的顺序是
+     * 导航开（广播）→ 400 毫秒后在前（1887）→ 再 1000 毫秒后左滑（1885），导航模式（1900 + 1899）提前打开。
+     * 这里先把测试色块挂到仪表屏，再按这个顺序把整套发一遍；15 秒后按相反顺序收回来，结果都写进诊断日志。
+     */
+    fun fullTest() {
+        if (fullTestRunning) {
+            toast("一键飞屏测试还在跑，等它跑完")
+            return
+        }
+        showTestCard()
+        if (testCard == null) return
+        fullTestRunning = true
+        mainHandler.removeCallbacks(fullTestSteps)
+        Log.i(TAG, "fly.full 一键飞屏测试开始：色块已挂，按 DiPlay 顺序发指令")
+        toast("一键飞屏测试：约 3 秒后仪表应出现绿色块，15 秒后收回")
+        fullTestAt = SystemClock.uptimeMillis()
+        fullTestIndex = 0
+        mainHandler.postDelayed(fullTestSteps, 0)
+    }
+
+    private var fullTestRunning = false
+    private var fullTestAt = 0L
+    private var fullTestIndex = 0
+
+    /** [指令, 发出时刻（毫秒，相对测试开始）]。 */
+    private val fullTestPlan = listOf(
+        FlyCommand.NAV_MODE_ON to 0L,
+        FlyCommand.NAV_ON to 1_100L,
+        FlyCommand.NAV_FRONT to 1_500L,
+        FlyCommand.FLY_LEFT to 2_600L,
+        FlyCommand.FLY_RIGHT to 17_600L,
+        FlyCommand.NAV_BACK to 18_800L,
+        FlyCommand.NAV_OFF to 19_900L,
+        FlyCommand.NAV_MODE_OFF to 21_000L,
+    )
+
+    private val fullTestSteps = object : Runnable {
+        override fun run() {
+            if (fullTestIndex >= fullTestPlan.size) {
+                fullTestRunning = false
+                dismissTestCard()
+                Log.i(TAG, "fly.full 一键飞屏测试结束：仪表上出现过绿色块 = 翻页、显示屏、窗口三样都通；没出现看 fly.extra 行")
+                return
+            }
+            val (command, at) = fullTestPlan[fullTestIndex++]
+            val elapsed = SystemClock.uptimeMillis() - fullTestAt
+            if (elapsed < at) {
+                fullTestIndex--
+                mainHandler.postDelayed(this, at - elapsed)
+                return
+            }
+            lastDebugAt = Long.MIN_VALUE
+            debug(command)
+            mainHandler.postDelayed(this, 0)
+        }
+    }
+
     // ---------------------------------------------------------------- 诊断：仪表测试色块
 
     private var testCard: FlyTestPresentation? = null

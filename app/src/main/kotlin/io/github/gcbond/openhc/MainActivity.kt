@@ -659,6 +659,14 @@ class MainActivity : AppCompatActivity() {
             diagFlyBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
         }
         diagRoot.addView(diagFlyBar)
+        // 「一键飞屏」（不需要投屏）：先挂测试色块，再按 DiPlay 的顺序把整套指令发一遍，仪表出绿块 = 翻页成功。
+        val diagFlyFull = Button(this).apply {
+            text = "一键飞屏测试（不用投屏，约 3 秒后仪表应出现绿色块）"
+            textSize = if (wide) 14f else 11f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { fly.fullTest() }
+        }
+        diagRoot.addView(diagFlyFull, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
         // 「蓝牙拨号测试」一排（只在 E01 上显示）：让车机侧蓝牙组件按三种拨法各拨一次手机，看手机接不接（无线卡住的根因在这）。
         if (e01Features()) {
             val diagBtBar = LinearLayout(this).apply {
@@ -684,6 +692,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 diagBtBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
             }
+            // 「监听 FE35」：不拨，等手机拨进车机（补丁版守护进程的 selector 4）。手机端要先发现车机才会拨入。
+            diagBtBar.addView(Button(this).apply {
+                text = "监听 FE35"
+                textSize = if (wide) 14f else 11f
+                setPadding(dp(10), 0, dp(10), 0)
+                setOnClickListener { runListenProbe() }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
             diagRoot.addView(diagBtBar)
         }
         val diagScroll = ScrollView(this)
@@ -1022,8 +1037,9 @@ class MainActivity : AppCompatActivity() {
         val dialog = android.app.AlertDialog.Builder(this)
             .setTitle("恢复 USB 口")
             .setMessage(
-                "会按顺序试：① 两个口断电 1.5 秒再上电；② 还没认出就复位集线器上的口；③ 再不行让内核重新探测整个集线器" +
-                    "（TBox 和车机网络会断几秒再回来，蓝牙不受影响）。哪一步认出了就停。\n\n继续吗？",
+                "只动数据口 usb2（手机插的那个）。会按顺序试：① 断电 1.5 秒再上电；② 还没认出就让集线器清掉过流记录、重新给口供电、复位；" +
+                    "③ 再不行让内核重新探测整个集线器（TBox 和车机网络会断几秒再回来，蓝牙不受影响）。哪一步认出了就停。\n\n" +
+                    "如果最后说「集线器没看到设备」而手机插着在充电：把手机拔掉、等 3 秒再插，会立刻认出。\n\n继续吗？",
             )
             .setPositiveButton("继续") { _, _ -> runUsbRecovery(text) }
             .setNegativeButton("取消", null)
@@ -1033,7 +1049,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun runUsbRecovery(text: TextView) {
         usbRestoring = true
-        text.append("\n\n----- 恢复 USB 口：断电再上电 → 端口复位 → 重新探测集线器（认出就停），请稍等… -----\n")
+        io.github.gcbond.openhc.platform.usb.E01UsbWatch.manualRecoverAt = System.currentTimeMillis()
+        text.append("\n\n----- 恢复 USB 口：断电再上电 → 救口（清过流位 / 供电 / 复位）→ 重新探测集线器（认出就停），请稍等… -----\n")
         lifecycleScope.launch {
             val outcome = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 io.github.gcbond.openhc.platform.usb.E01UsbRecovery.recover(this@MainActivity, allowReprobe = true)
@@ -1114,6 +1131,18 @@ class MainActivity : AppCompatActivity() {
                 io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.run(selector, target)
             }
             diagTextView.text = "----- 蓝牙拨号测试 ${android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())} -----\n$result\n\n" + diagTextView.text
+        }
+    }
+
+    /** 诊断页「监听 FE35」：车机侧蓝牙组件登记监听、不拨号，等手机经 FE35 拨入，30 秒后把结论写进界面和日志。 */
+    private fun runListenProbe() {
+        lifecycleScope.launch {
+            Toast.makeText(this@MainActivity, "开始监听 FE35，等手机拨入（30 秒）", android.widget.Toast.LENGTH_LONG).show()
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                runCatching { io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.listen() }
+                    .getOrElse { "监听测试出错：${it.javaClass.simpleName}：${it.message}" }
+            }
+            diagTextView.text = "----- 蓝牙监听测试 ${android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())} -----\n$result\n\n" + diagTextView.text
         }
     }
 
@@ -1813,6 +1842,9 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     controller.state.collect { state ->
                         if (!projectionWireless) updateWiredState(state)
+                        // 连接进行中（等手机 → 投屏 → 收尾）不许 USB 巡检做自动恢复；IDLE / 等重插时才放开。见 E01UsbWatch.connectionBusy。
+                        io.github.gcbond.openhc.platform.usb.E01UsbWatch.connectionBusy =
+                            !projectionWireless && state.phase != Phase.IDLE && state.phase != Phase.REPLUG_REQUIRED
                     }
                 }
                 launch {

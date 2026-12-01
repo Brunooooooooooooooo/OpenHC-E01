@@ -70,7 +70,15 @@ object E01UsbWatch {
     private val USB1_CUT = Regex("usb1\\(otg_peripheral\\)=\\S*(, )?power off")
     private val USB2_CUT = Regex("usb2\\(host_peripheral\\)=\\S*(, )?power off")
 
-    private val PLUGGED = Regex("^1-1\\.4(\\s|\\.)|^1-1\\.(2|4|5)\\.\\d")
+    /**
+     * 这一行设备是不是挂在车主口上的（[plugged] 用）。设备树每行「地址 厂商:产品 …」：
+     * - `1-1.2 xxx:xxx`：直接插在 usb2 上的（手机 12d1:107e 就是这样）——但内部设备 346d:5678 也在这，不算；
+     * - `1-1.4 …` / `1-1.5 …`：usb1 直插 / 内部 USB2 控制器；
+     * - `1-1.N.M`：挂在带供电集线器下面的。
+     * 2026-12-01 之前的写法漏了 `1-1.2␠`（只认 1-1.4 带空格），于是 usb2 上的手机永远算「没认出」：恢复流程每次都走完三步、
+     * 自动恢复把插手机那一瞬开关读 off 当成过流、断电切在枚举中间——那次「有时管用有时不管用」一半是它造成的。
+     */
+    private val PLUGGED = Regex("^1-1\\.2(?=\\s|:|$)(?!\\s+346d:5678)|^1-1\\.[45](?=\\s|:|$)|^1-1\\.(2|4|5)\\.\\d")
 
     /** 这一行设备是不是挂在车主口上的（[plugged] 用）。 */
     fun isPlugged(line: String): Boolean = PLUGGED.containsMatchIn(line)
@@ -90,6 +98,16 @@ object E01UsbWatch {
         private set
 
     private const val MAX_AUTO_REPROBES = 1
+
+    /** 应用有连接在进行（等手机、握手中、投屏中）时为 true：这时候绝不做自动恢复（12-01 自动恢复的断电切断了两次正在进行的连接）。 */
+    @Volatile
+    var connectionBusy: Boolean = false
+
+    /** 车主上一次按「恢复 USB 口」的时间：之后 [MANUAL_LOCKOUT_MILLIS] 内不自动恢复。 */
+    @Volatile
+    var manualRecoverAt: Long = 0L
+
+    const val MANUAL_LOCKOUT_MILLIS = 30_000L
 
     /**
      * 车主能插的口上现在认出来的设备：直接插在 4 号口的（`1-1.4`）和挂在 2、4、5 号口下面集线器里的（`1-1.N.M`）。
@@ -130,21 +148,21 @@ object E01UsbWatch {
                     lastTree = tree
                     this.tree = tree
 
-                    // 过流自动恢复：连着两轮开关是 off、车主口上一个设备都没有，才算过流保护断的。
+                    // 过流自动恢复：开关连着 3 轮（6 秒）是 off、车主口上一个设备都没有、没有连接正在进行、30 秒内没按过「恢复」，才算过流保护断的。
+                    // 12-01 下午：插手机那一瞬开关会读 off 一两轮，之前只看 2 轮 + 判断漏了 usb2，三次自动恢复全是误触发。
                     val cut = cutPorts(state)
                     if (cut.isEmpty() || paused || !autoRecover) {
                         cutRounds = 0
                     } else {
                         cutRounds++
                         val plugged = tree.filter { PLUGGED.containsMatchIn(it) }
-                        if (cutRounds >= 2 && plugged.isEmpty() && autoCycles < MAX_AUTO_CYCLES) {
+                        val quiet = System.currentTimeMillis() - manualRecoverAt > MANUAL_LOCKOUT_MILLIS
+                        if (cutRounds >= 3 && plugged.isEmpty() && autoCycles < MAX_AUTO_CYCLES && !connectionBusy && quiet) {
                             autoCycles++
                             autoCycledAt = System.currentTimeMillis()
                             Log.w(TAG, "车主口 ${cut.joinToString("/")} 的供电断着（第 $cutRounds 轮），一个设备都没认出：自动恢复（第 $autoCycles 次）")
-                            // 由轻到重：断电再上电 → 端口复位 → 重新探测集线器（只自动做一次）；见 E01UsbRecovery。
-                            val allowReprobe = autoReprobes < MAX_AUTO_REPROBES
-                            if (allowReprobe) autoReprobes++
-                            val outcome = E01UsbRecovery.recover(appContext, allowReprobe)
+                            // 自动只做「断电再上电 → 救口」，不做重新探测集线器（TBox 会掉）；见 E01UsbRecovery。
+                            val outcome = E01UsbRecovery.recover(appContext, allowReprobe = false, ports = cut.mapNotNull { if (it == "usb1") E01UsbHub.PORT_USB1 else E01UsbHub.PORT_USB2 })
                             for (line in outcome.text.lines().takeLast(6)) Log.i(TAG, "  $line")
                             Thread.sleep(1_000L)
                             lastState = null

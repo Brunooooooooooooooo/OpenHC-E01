@@ -90,6 +90,48 @@ static int feature(int fd, int port, int set, int feat) {
     return ctrl(fd, RT_PORT_OUT, set ? REQ_SET_FEATURE : REQ_CLEAR_FEATURE, feat, port, 0, NULL);
 }
 
+static int read_devnum(const char *dev) {
+    char f[160], buf[64];
+    FILE *fp;
+    snprintf(f, sizeof f, "/sys/bus/usb/devices/%s/devnum", dev);
+    fp = fopen(f, "r");
+    if (!fp) return -1;
+    int n = -1;
+    if (fgets(buf, sizeof buf, fp)) n = atoi(buf);
+    fclose(fp);
+    return n;
+}
+
+/* Unbind and re-bind the hub's interface (1-1:1.0) so the kernel hub driver re-probes every port with something
+ * connected. Children (TBox 1-1.1, RNDIS 1-1.3 ...) drop for a few seconds. Verified by the child devnum changing.
+ * Doing it here (not through `echo > unbind` on the root channel) because on 2026-12-01 that returned rc=1 silently. */
+static int reprobe(const char *dev) {
+    char f[192], child[192], iface[64];
+    snprintf(iface, sizeof iface, "%s:1.0", dev);
+    snprintf(child, sizeof child, "%s.1", dev); /* TBox modem, always present on E01: its devnum proves re-enumeration */
+    int before = read_devnum(child);
+    snprintf(f, sizeof f, "/sys/bus/usb/drivers/usb/unbind");
+    FILE *fp = fopen(f, "w");
+    if (!fp) { printf("reprobe: open unbind: %s\n", strerror(errno)); return -1; }
+    size_t w = fwrite(iface, 1, strlen(iface), fp);
+    int e1 = ferror(fp) ? errno : 0;
+    fclose(fp);
+    if (w != strlen(iface)) { printf("reprobe: unbind %s failed: %s\n", iface, e1 ? strerror(e1) : "short write"); return -1; }
+    printf("reprobe: unbind %s ok (child %s devnum %d)\n", iface, child, before);
+    sleep(1);
+    snprintf(f, sizeof f, "/sys/bus/usb/drivers/usb/bind");
+    fp = fopen(f, "w");
+    if (!fp) { printf("reprobe: open bind: %s\n", strerror(errno)); return -1; }
+    w = fwrite(iface, 1, strlen(iface), fp);
+    e1 = ferror(fp) ? errno : 0;
+    fclose(fp);
+    if (w != strlen(iface)) { printf("reprobe: bind %s failed: %s\n", iface, e1 ? strerror(e1) : "short write"); return -1; }
+    sleep(2);
+    int after = read_devnum(child);
+    printf("reprobe: bind %s ok, child %s devnum %d -> %d (%s)\n", iface, child, before, after, after > before && after > 0 ? "re-enumerated" : "NOT re-enumerated");
+    return (after > before && after > 0) ? 0 : -1;
+}
+
 static void print_status(int fd, int port) {
     unsigned st = 0, ch = 0;
     if (get_status(fd, port, &st, &ch) < 0) {
@@ -114,9 +156,10 @@ int main(int argc, char **argv) {
     char path[96];
     int fd, port, rc = 0;
     if (argc < 3) {
-        printf("usage: usbres <hub> status [port...] | reset <port> | disable <port> | clear <port> | power <port> on|off\n");
+        printf("usage: usbres <hub> status [port...] | reset <port> | disable <port> | clear <port> | power <port> on|off | reprobe\n");
         return 1;
     }
+    if (!strcmp(argv[2], "reprobe")) return reprobe(argv[1]) ? 1 : 0;
     fd = open_hub(argv[1], path, sizeof path);
     if (fd < 0) return 1;
     if (!strcmp(argv[2], "status")) {

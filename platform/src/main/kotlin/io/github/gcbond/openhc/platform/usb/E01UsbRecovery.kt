@@ -5,16 +5,20 @@ import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.wifi.E01RootShell
 
 /**
- * E01：USB 口「只充电、不认设备」的整套恢复，由轻到重，每一步做完看一眼车主口上认出了什么，认出就停：
+ * E01：USB 口「只充电、不认设备」的整套恢复，由轻到重，每一步做完看一眼车主口上认出了什么，认出就停。
+ * 只动车机的数据口 usb2（[E01UsbHub.DATA_PORT]；12-01 实车两次全通都是它，usb1 一整天没见过设备）。
  *
- * 1. 记下集线器上两个车主口的状态（[E01UsbHub.status]：有没有连接、有没有启用、还报不报过流）；
- * 2. 两个口供电「断 1.5 秒再上电」（[E01UsbProtect.powerCycle]）——插着的设备掉一次电，内核当它重新插入去认。
- *    2026-11-30 实车这样就成了（开关断→上电后 1 秒手机认出）；
- * 3. 还是没认出、而集线器说「有连接但没启用」或「还报过流」：复位那个口（[E01UsbHub.reset]）；
- * 4. 还是没认出：让内核重新探测整个集线器（[E01UsbHub.reprobe]，TBox 和车机网络会断几秒）。
- *    2026-12-01 实车：过流后 20 分钟反复插拔都没认出，内核在 1-1.2 上连内部设备都没认回来，像是内核把这个口停了，
- *    这一步就是为它准备的；
- * 5. 最后再记一次口状态，按集线器说的给出结论（数据线没接上 / 保护没放开 / 内核放弃了 / 已认出）。
+ * 2026-12-01 下午实车分清了两类「不认」，集线器（GetStatus）自己说的：
+ * - 类型 A（没过流）：口供电正常、没连接。手机插着只充电，是在等 VBUS 上升沿 → 断电 1.5 秒再上电，1 秒认出（14:13、11-30 17:50）。
+ * - 类型 B（过流后）：集线器把口的供电位清 0（status=0x0000）并挂着过流变化位（change=0x0008）；MCU 开关回到 on 之后供电位会回来，
+ *   但数据线没接到集线器（0x0100 没连接）——MCU 把切换开关切回了内部设备，要等一次新的插拔（14:21 内部设备回来 → 14:22 重插立刻认出）。
+ *
+ * 步骤：
+ * 1. 记下集线器上数据口的状态（[E01UsbHub.status]）；
+ * 2. 断电再上电（[E01UsbProtect.powerCycle]）——类型 A 就好；
+ * 3. [E01UsbHub.revive]：清掉过流 / 连接变化位、给集线器 SET_FEATURE(PORT_POWER)、有连接没启用就复位——类型 B 要的；
+ * 4. 还没认出：让内核重新探测整个集线器（[E01UsbHub.reprobe]，usbres 做并核对 TBox 的 devnum；TBox 和车机网络会断几秒）；
+ * 5. 结论按集线器说的给：类型 B 的「没连接」直接告诉车主「拔掉手机等 3 秒再插」。
  *
  * 自动恢复（[E01UsbWatch]）和诊断页「恢复 USB 口」都走这里；[allowReprobe] 为 false 时自动恢复不做第 4 步。
  * 全程 root 命令和等待，放后台线程。返回给人看的几行。
@@ -29,44 +33,49 @@ object E01UsbRecovery {
         val recovered: Boolean get() = plugged.isNotEmpty()
     }
 
-    fun recover(context: Context?, allowReprobe: Boolean = true, cutMillis: Long = E01UsbProtect.CUT_MILLIS): Outcome {
+    fun recover(context: Context?, allowReprobe: Boolean = true, cutMillis: Long = E01UsbProtect.CUT_MILLIS, ports: List<Int> = listOf(E01UsbHub.DATA_PORT)): Outcome {
         val sb = StringBuilder()
         var step = 0
+        // 只动车机的数据口 usb2（和供电开关断着的口）；usb1 一整天没见过设备，不再去碰它。
+        val targets = (ports + E01UsbHub.DATA_PORT).distinct()
+        sb.appendLine("恢复的口：${targets.joinToString("、") { if (it == E01UsbHub.DATA_PORT) "usb2（数据口，集线器 $it 号口）" else "集线器 $it 号口" }}")
         val before = E01UsbWatch.plugged()
         sb.appendLine("恢复前车主口上认出的设备：${if (before.isEmpty()) "没有" else before.joinToString(" | ")}")
-        val statusBefore = context?.let { E01UsbHub.status(it) }.orEmpty()
+        val statusBefore = context?.let { E01UsbHub.status(it, targets) }.orEmpty()
         statusBefore.forEach { sb.appendLine(it.describe()) }
 
-        // 1. 断电再上电。
-        val results = E01UsbProtect.cycleAllBestEffort(cutMillis)
+        // 1. 断电再上电。类型 A（没过流、手机在等 VBUS 上升沿）这一步就好，1 秒认出。
         step = 1
-        for (r in results) sb.appendLine("  ${r.port.name}（${r.port.hubPort}）断电再上电：${r.detail}")
+        for (port in targets) {
+            val p = E01UsbProtect.forHubPort(port) ?: continue
+            val r = E01UsbProtect.powerCycle(p, cutMillis)
+            sb.appendLine("  ${r.port.name}（${r.port.hubPort}）断电再上电：${r.detail}")
+        }
         val plugged1 = settle()
         sb.appendLine("  上电 ${SETTLE_MILLIS / 1000} 秒后车主口上认出的设备：${show(plugged1)}")
         if (plugged1.isNotEmpty()) return finish(sb, plugged1, step, "断电再上电后认出来了")
 
-        // 2. 看集线器怎么说；有连接没启用 / 还报过流的口复位一下。
-        val status1 = context?.let { E01UsbHub.status(it) }.orEmpty()
+        // 2. 集线器那边：清变化位、重新给口供电、有连接没启用就复位。类型 B（过流后集线器把口的供电位清 0、挂着过流变化位）是这一步。
+        step = 2
+        val status1 = context?.let { E01UsbHub.status(it, targets) }.orEmpty()
         sb.appendLine("  集线器现在的说法：")
         status1.forEach { sb.appendLine(it.describe()) }
-        val suspects = status1.filter { it.ok && it.connect && (!it.enable || it.overCurrent) }
-        if (suspects.isNotEmpty()) {
-            for (p in suspects) {
-                sb.appendLine(E01UsbHub.reset(context!!, p.port))
-                Log.i(TAG, "${p.port} 号口复位：${p.raw}")
+        if (context != null && status1.isNotEmpty()) {
+            for (p in status1.filter { it.needsRevive }) {
+                Log.i(TAG, "救 ${p.port} 号口：${p.raw}")
+                sb.appendLine(E01UsbHub.revive(context, p.port))
             }
-            step = 2
             val plugged2 = settle()
-            sb.appendLine("  复位后车主口上认出的设备：${show(plugged2)}")
-            if (plugged2.isNotEmpty()) return finish(sb, plugged2, step, "端口复位后认出来了")
-        } else if (status1.isNotEmpty()) {
-            sb.appendLine("  集线器没报「有连接没启用」的口，跳过端口复位。")
+            sb.appendLine("  救过之后车主口上认出的设备：${show(plugged2)}")
+            if (plugged2.isNotEmpty()) return finish(sb, plugged2, step, "清过流位、重新供电后认出来了")
+        } else {
+            sb.appendLine("  没有集线器小工具，跳过这一步。")
         }
 
-        // 3. 让内核重新探测集线器。
-        if (allowReprobe) {
+        // 3. 让内核重新探测集线器（usbres 做，会核对 TBox 的 devnum）。
+        if (allowReprobe && context != null) {
             sb.appendLine("  还没认出：让内核重新探测整个集线器（TBox、车机网络会断几秒）…")
-            sb.appendLine(E01UsbHub.reprobe())
+            sb.appendLine(E01UsbHub.reprobe(context))
             step = 3
             try {
                 Thread.sleep(5_000L)
@@ -81,14 +90,16 @@ object E01UsbRecovery {
         }
 
         // 4. 结论。
-        val statusEnd = context?.let { E01UsbHub.status(it) }.orEmpty()
+        val statusEnd = context?.let { E01UsbHub.status(it, targets) }.orEmpty()
         if (statusEnd.isNotEmpty()) {
             sb.appendLine("  最后集线器的说法：")
             statusEnd.forEach { sb.appendLine(it.describe()) }
-            val verdicts = statusEnd.mapNotNull { it.verdict() }
+            val verdicts = statusEnd.filter { it.port == E01UsbHub.DATA_PORT }.mapNotNull { it.verdict() }
             if (verdicts.isNotEmpty()) {
-                sb.appendLine("结论（按集线器 2 号口 = usb2、4 号口 = usb1 的顺序）：")
+                sb.appendLine("结论：")
                 verdicts.forEach { sb.appendLine("      $it") }
+            } else {
+                sb.appendLine("结论：集线器说数据口是好的（供电、有连接、启用了），设备在树上却没出现：刷新一下看。")
             }
         } else {
             sb.appendLine("结论：还是没认出，集线器的口状态也读不到（没有 root 通道或小工具没跑起来）。换线、换口；还不行只能重启车机。把这段发给开发者。")

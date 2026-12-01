@@ -38,25 +38,51 @@ object E01UsbHub {
     /** usb2（host_peripheral，集线器 2 号口；和内部设备 346d:5678 共用）。 */
     const val PORT_USB2 = 2
 
+    /**
+     * 车机的数据口 = usb2（集线器 2 号口，1-1.2）。12-01 实车两次有线全通都是手机在 1-1.2 上认出的；
+     * usb1（4 号口）一整天都是 0x0100（供电、没连接），插什么都不认。恢复只动它（再带上供电开关断着的口）。
+     */
+    const val DATA_PORT = PORT_USB2
+
     /** 车主能插的两个口对应的集线器口号。 */
     val USER_PORTS = listOf(PORT_USB1, PORT_USB2)
 
-    class PortStatus(val port: Int, val connect: Boolean, val enable: Boolean, val overCurrent: Boolean, val raw: String, val error: String? = null) {
+    class PortStatus(
+        val port: Int,
+        val connect: Boolean,
+        val enable: Boolean,
+        val overCurrent: Boolean,
+        val raw: String,
+        val error: String? = null,
+        /** wPortStatus 第 8 位：集线器自己给这个口供着电（过流后集线器会把它清 0，MCU 开关回到 on 也不会自己回来）。 */
+        val powerOn: Boolean = true,
+        /** wPortChange 第 3 位：集线器记着「发生过一次过流」，没清之前这个口不会重新工作。 */
+        val overCurrentChange: Boolean = false,
+    ) {
         val ok: Boolean get() = error == null
 
         /** 给人看的一句。 */
         fun describe(): String = if (error != null) "  集线器 1-1 的 $port 号口：读不到（$error）" else "  集线器 1-1 的 $port 号口：$raw"
 
+        /** 口是好的：供电、有连接、启用了。 */
+        val healthy: Boolean get() = ok && powerOn && connect && enable && !overCurrent
+
+        /** 要救一下的口：供电断了、挂着过流变化位、还报过流、或有连接没启用。 */
+        val needsRevive: Boolean get() = ok && (!powerOn || overCurrentChange || overCurrent || (connect && !enable))
+
         /**
-         * 从集线器的角度看这个口为什么认不出设备；认得出（连接且启用）返回 null。
-         * - 没连接：数据线没接到集线器（手机只充电就是这个状态：VBUS 有、D+/D- 没有），车机这边没事可做；
+         * 从集线器的角度这个口为什么认不出设备；口是好的返回 null。
+         * - 集线器把口的供电断了：过流保护后它会这样，MCU 开关回到 on 也不会自己回来，要给集线器重新 SET_FEATURE(POWER)；
          * - 过流还在：保护芯片 / MCU 还没放开，再断电也没用；
+         * - 没连接：数据线没接到集线器。两种：手机在等 VBUS 上升沿（断电再上电就好），或者过流后 MCU 把数据通道切回了
+         *   内部设备、要等一次新的插拔（拔掉手机等 3 秒再插）；
          * - 连接着但没启用：内核把这个口停了，复位端口 / 重新探测集线器才有机会。
          */
         fun verdict(): String? = when {
             error != null -> "集线器的口状态读不出来，原因没法判断"
-            !connect -> "集线器在这个口上没看到设备（数据线没接上）。手机只充电就是这个状态：换线、换口、换手机那一头的插头再试，车机这边没什么可恢复的"
+            !powerOn -> "集线器把这个口的供电断着（过流保护后它会这样）；恢复时会给它重新供电"
             overCurrent -> "集线器还报着这个口过流：保护还没放开，等 10 秒再点「恢复 USB 口」，还不行只能重启车机"
+            !connect -> "集线器在这个口上没看到设备。手机没插就是这个；如果手机插着在充电：过流后数据通道被切回了内部设备，要把手机拔掉、等 3 秒再插，插上会立刻认出"
             !enable -> "集线器看到设备了，但内核没启用这个口：内核的集线器驱动放弃过它，要复位端口或重新探测集线器"
             else -> null
         }
@@ -108,7 +134,15 @@ object E01UsbHub {
                 result += PortStatus(port, false, false, false, line, "读不到（${line.substringAfter("status=")}）")
                 continue
             }
-            result += PortStatus(port, status and 0x1 != 0, status and 0x2 != 0, status and 0x8 != 0, line + " change=0x%04x".format(change ?: 0))
+            result += PortStatus(
+                port,
+                status and 0x1 != 0,
+                status and 0x2 != 0,
+                status and 0x8 != 0,
+                line + " change=0x%04x".format(change ?: 0),
+                powerOn = status and 0x100 != 0,
+                overCurrentChange = (change ?: 0) and 0x8 != 0,
+            )
         }
         return result
     }
@@ -121,29 +155,38 @@ object E01UsbHub {
     }
 
     /**
-     * 让内核重新探测整个集线器（解绑再绑回 `1-1:1.0`）。TBox、RNDIS 会掉几秒再回来。
-     * 返回给人看的两行；没有 root 通道时说明原因。
+     * 救一个口（12-01 实车定的三样）：清掉过流 / 连接 / 复位变化位 → 给集线器 SET_FEATURE(PORT_POWER)（过流后集线器会把这个位清 0，
+     * MCU 开关回到 on 也不会自己回来）→ 集线器说有连接但没启用就复位。返回给人看的几行。
      */
-    fun reprobe(): String {
-        if (!E01RootShell.isAvailable()) return "  没有 root 通道，重新探测不了"
+    fun revive(context: Context, port: Int): String {
+        val file = helper(context) ?: return "  $port 号口：没有集线器小工具，救不了"
         val sb = StringBuilder()
-        val (rcOff, outOff) = E01RootShell.execute("echo 1-1:1.0 > /sys/bus/usb/drivers/usb/unbind")
-        sb.appendLine("  解绑集线器 1-1:1.0：rc=$rcOff ${outOff.trim()}")
-        Log.i(TAG, "解绑集线器 1-1:1.0：rc=$rcOff ${outOff.trim()}")
-        try {
-            Thread.sleep(1_500L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+        val (rcClear, outClear) = run(file, "clear", port.toString())
+        sb.appendLine("  $port 号口清变化位：rc=$rcClear ${outClear.trim().ifEmpty { "没有输出" }}")
+        val (rcPower, outPower) = run(file, "power", port.toString(), "on")
+        sb.appendLine("  $port 号口集线器供电：rc=$rcPower ${outPower.trim().ifEmpty { "没有输出" }}")
+        val after = status(context, listOf(port)).firstOrNull()
+        if (after?.ok == true) {
+            sb.appendLine(after.describe())
+            if (after.connect && !after.enable) sb.appendLine(reset(context, port).trimEnd())
         }
-        val (rcOn, outOn) = E01RootShell.execute("echo 1-1:1.0 > /sys/bus/usb/drivers/usb/bind")
-        sb.appendLine("  绑回集线器 1-1:1.0：rc=$rcOn ${outOn.trim()}（TBox 和车机网络会断几秒再回来）")
-        Log.i(TAG, "绑回集线器 1-1:1.0：rc=$rcOn ${outOn.trim()}")
         return sb.toString().trimEnd()
+    }
+
+    /**
+     * 让内核重新探测整个集线器（解绑再绑回 `1-1:1.0`，由 usbres 做：它会报 errno，并用 TBox 1-1.1 的 devnum 证明真的重新枚举了）。
+     * TBox、RNDIS 会掉几秒再回来。12-01 之前走 root 通道的 `echo > unbind` 一直是 rc=1 静默失败，所以改成小工具做。
+     */
+    fun reprobe(context: Context): String {
+        val file = helper(context) ?: return "  没有集线器小工具，重新探测不了"
+        val (rc, out) = run(file, "reprobe")
+        Log.i(TAG, "重新探测集线器：rc=$rc ${out.trim()}")
+        return "  重新探测集线器（usbres reprobe）：rc=$rc ${out.trim().ifEmpty { "没有输出" }}（TBox 和车机网络会断几秒再回来）"
     }
 
     /** 集线器接口现在绑在驱动上吗（/sys/bus/usb/drivers/usb/1-1:1.0 存在）；查不到返回 null。 */
     fun bound(): Boolean? {
-        val (rc, out) = E01RootShell.execute("ls /sys/bus/usb/drivers/usb/1-1:1.0")
+        val (rc, out) = E01RootShell.execute("ls -d /sys/bus/usb/drivers/usb/1-1:1.0")
         if (rc == null) return null
         return rc == 0 && out.contains("1-1:1.0")
     }

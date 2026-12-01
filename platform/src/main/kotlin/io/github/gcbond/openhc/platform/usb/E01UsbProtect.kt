@@ -42,6 +42,9 @@ object E01UsbProtect {
         Port(ACTION_RESET_HOST, "usb2", "集线器 1-1 的 2 号口"),
     )
 
+    /** 集线器口号 → 供电开关（4 = usb1，2 = usb2）；对不上返回 null。 */
+    fun forHubPort(port: Int): Port? = PORTS.firstOrNull { it.hubPort.endsWith("$port 号口") }
+
     /** 一次调用的结果：[ok] 为 null 表示服务没应答（拿不到服务、事务失败），否则是服务答应不答应；[detail] 给人看。 */
     data class Result(val port: Port, val ok: Boolean?, val detail: String) {
         val success: Boolean get() = ok == true
