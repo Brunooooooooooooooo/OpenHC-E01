@@ -598,12 +598,19 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showRemoteDebug() }
         }
         io.github.gcbond.openhc.diagnostics.RemoteDebug.attach(this)
-        // E01：车机有网 → 诊断报告和实时日志直接发到电脑上跑的 tools/diagrecv/recv.py（见 RemoteUpload）。
+        // 诊断报告和实时日志直接发出去：电脑上跑的 tools/diagrecv/recv.py（RemoteUpload），或车主自己的服务器（ServerUpload）。
+        // 2026-12-01 车主在模拟器上找不到按钮：以前只在 E01 上显示，现在任何机器都显示。
         val diagUploadBtn = Button(this).apply {
-            text = "传到电脑"
+            text = "导出到电脑/服务器"
+            if (wide) textSize = 18f
+            setOnClickListener { showRemoteUpload() }
+        }
+        // E01：把补丁版车机蓝牙组件永久装进 /system（GeekPlay 的路，见 E01BtPermanent）。只在 E01 上显示。
+        val diagBtFwBtn = Button(this).apply {
+            text = "车机蓝牙组件"
             if (wide) textSize = 18f
             visibility = if (e01Features()) View.VISIBLE else View.GONE
-            setOnClickListener { showRemoteUpload() }
+            setOnClickListener { showBtFirmware() }
         }
         val diagBackBtn = Button(this).apply {
             text = getString(R.string.action_back)
@@ -611,7 +618,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showScreen(Screen.HOME) }
         }
         diagBar.addView(diagTitleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagNetBtn, diagUploadBtn, diagBackBtn)) {
+        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagNetBtn, diagBtFwBtn, diagUploadBtn, diagBackBtn)) {
             b.setPadding(dp(16), 0, dp(16), 0)
             diagBar.addView(
                 b,
@@ -1207,27 +1214,51 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(8), dp(16), dp(8))
         }
         val scroll = ScrollView(this).apply { addView(text) }
-        val address = android.widget.EditText(this).apply {
-            hint = "电脑 IP:端口（找得到就不用填），如 192.168.43.100:8787"
+        fun field(hintText: String, initial: String, secret: Boolean = false) = android.widget.EditText(this).apply {
+            hint = hintText
             isSingleLine = true
             setTextColor(Color.WHITE)
             setHintTextColor(0x88FFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            uploadTarget?.let { setText(it.key) }
+            if (secret) inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            if (initial.isNotEmpty()) setText(initial)
         }
+        fun label(value: String) = TextView(this).apply {
+            this.text = value
+            setTextColor(0xCCFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(4), dp(10), dp(4), dp(2))
+        }
+        val savedServer = io.github.gcbond.openhc.diagnostics.ServerUpload.load(this)
+        val serverUrl = field("https://你的服务器:8787/upload（或 http://）", savedServer.url)
+        val serverToken = field("口令（服务器没设就留空）", savedServer.token, secret = true)
+        val address = field("电脑 IP:端口（找得到就不用填），如 192.168.43.100:8787", uploadTarget?.key ?: "")
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), 0, dp(8), dp(8))
+            addView(label("服务器（车主自己的，公网也行；协议见 ServerUpload.kt，recv.py --token --cert 就能当它）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(serverUrl, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(serverToken, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(label("电脑（同一个网：电脑连车机热点，或都在车机 TBox 网 / 手机热点）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(address, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(260)))
+            addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220)))
+        }
+        fun serverFromInput(save: Boolean): io.github.gcbond.openhc.diagnostics.ServerUpload.Endpoint? {
+            val e = io.github.gcbond.openhc.diagnostics.ServerUpload.load(this@MainActivity).let { saved ->
+                io.github.gcbond.openhc.diagnostics.ServerUpload.Endpoint(serverUrl.text.toString().trim(), serverToken.text.toString().trim(), saved.pin)
+            }
+            if (!e.valid) return null
+            if (save) io.github.gcbond.openhc.diagnostics.ServerUpload.save(this@MainActivity, e)
+            return e
         }
         fun status() {
             val target = uploadTarget
             val session = io.github.gcbond.openhc.diagnostics.RemoteUpload.live
+            val server = io.github.gcbond.openhc.diagnostics.ServerUpload.load(this)
             text.text = buildString {
-                appendLine("电脑：${target?.display ?: "还没找到（点「找电脑」，或在上面填电脑 IP 后点「用这个地址」）"}")
-                appendLine("电脑上：python tools/diagrecv/recv.py（同一网段：电脑连车机热点，或都在车机 TBox 网 / 手机热点）")
-                appendLine("实时日志：${if (session?.running == true) "开着（已发 ${session.sent} 行${session.lastError?.let { "，最近一次出错：$it" } ?: ""}）" else "没开"}")
+                appendLine("服务器：${if (server.valid) server.url + (if (server.pin.isNotEmpty()) "（已信任证书）" else "") else "没设（上面填地址，点「保存服务器」）"}")
+                appendLine("电脑：${target?.display ?: "还没找到（点「找电脑」，或在下面填电脑 IP 后点「用这个地址」）"}")
+                appendLine("实时日志：${if (session?.running == true) "开着 → ${session.label}（已发 ${session.sent} 行${session.lastError?.let { "，最近一次出错：$it" } ?: ""}）" else "没开"}")
                 appendLine("车机的地址：$lastAddresses")
             }
         }
@@ -1244,7 +1275,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         uploadDialog = android.app.AlertDialog.Builder(this)
-            .setTitle("传到电脑（车机有网时用）")
+            .setTitle("导出：电脑 / 服务器")
             .setView(column)
             .apply {
                 setPositiveButton("上传诊断报告", null)
@@ -1255,8 +1286,25 @@ class MainActivity : AppCompatActivity() {
         uploadDialog?.apply {
             setOnShowListener { d ->
                 (d as android.app.AlertDialog).getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-                    val target = uploadTarget ?: parseUploadTarget(address.text?.toString().orEmpty()) ?: run { bg({ "先找电脑，或填电脑 IP 点「用这个地址」" }) ; return@setOnClickListener }
-                    bg({ io.github.gcbond.openhc.diagnostics.RemoteUpload.uploadReport(this@MainActivity, target).let { "诊断报告已发给 ${target.display}：$it" } })
+                    // 配了哪个就发哪个：服务器（上面两个框）和电脑（找出来的 / 填的）都发。
+                    val server = serverFromInput(save = true)
+                    val target = uploadTarget ?: parseUploadTarget(address.text?.toString().orEmpty())
+                    if (server == null && target == null) {
+                        bg({ "先填服务器地址，或找电脑 / 填电脑 IP" })
+                        return@setOnClickListener
+                    }
+                    bg({
+                        val out = StringBuilder()
+                        server?.let { s ->
+                            val r = runCatching { io.github.gcbond.openhc.diagnostics.ServerUpload.uploadReport(this@MainActivity, s) }
+                            out.appendLine(if (r.isSuccess) "服务器：" + r.getOrThrow() else "服务器没发出去：${r.exceptionOrNull()?.message}")
+                        }
+                        target?.let { t ->
+                            val r = runCatching { io.github.gcbond.openhc.diagnostics.RemoteUpload.uploadReport(this@MainActivity, t) }
+                            out.appendLine(if (r.isSuccess) "电脑 ${t.display}：" + r.getOrThrow() else "电脑没发出去：${r.exceptionOrNull()?.message}")
+                        }
+                        out.toString().trim()
+                    })
                 }
                 (d as android.app.AlertDialog).getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
                     bg({
@@ -1282,6 +1330,24 @@ class MainActivity : AppCompatActivity() {
                             "用 ${t.display}；它说：${io.github.gcbond.openhc.diagnostics.RemoteUpload.ping(t)}"
                         }
                     },
+                    "保存服务器" to {
+                        val e = serverFromInput(save = true)
+                        if (e == null) "地址要以 http:// 或 https:// 开头" else "已保存 ${e.url}；它说：${io.github.gcbond.openhc.diagnostics.ServerUpload.ping(e)}"
+                    },
+                    "信任服务器证书" to {
+                        // 只连这一次、不验证、只读证书：把指纹记下来，以后只放行这一台（安卓 5.1 不认 Let's Encrypt 的根）。
+                        val e = serverFromInput(save = false)
+                        when {
+                            e == null -> "先填服务器地址"
+                            !e.secure -> "http 不需要证书"
+                            else -> {
+                                val seen = io.github.gcbond.openhc.diagnostics.ServerUpload.fetchCertificateFingerprint(e)
+                                val pinned = e.copy(pin = io.github.gcbond.openhc.diagnostics.ServerUpload.pinOf(seen))
+                                io.github.gcbond.openhc.diagnostics.ServerUpload.save(this@MainActivity, pinned)
+                                "已记下服务器证书：$seen\n之后它就按这个指纹放行；换证书要再点一次。它说：${io.github.gcbond.openhc.diagnostics.ServerUpload.ping(pinned)}"
+                            }
+                        }
+                    },
                     "实时日志 开/关" to {
                         val session = io.github.gcbond.openhc.diagnostics.RemoteUpload.live
                         if (session?.running == true) {
@@ -1289,11 +1355,21 @@ class MainActivity : AppCompatActivity() {
                             "实时日志已停（共 ${session.sent} 行）"
                         } else {
                             val t = uploadTarget ?: parseUploadTarget(address.text?.toString().orEmpty())
-                            if (t == null) "先找电脑或填地址" else {
+                            val s = serverFromInput(save = true)
+                            if (t == null && s == null) "先填服务器地址，或找电脑 / 填电脑 IP" else {
                                 // 先把完整报告发一份当上下文，再开始实时；报告发不出去也照常实时。
-                                val report = runCatching { io.github.gcbond.openhc.diagnostics.RemoteUpload.uploadReport(this@MainActivity, t) }.getOrElse { "报告没发出去：${it.message}" }
-                                io.github.gcbond.openhc.diagnostics.RemoteUpload.startLive(t) { _ -> }
-                                "报告：$report\n实时日志开始（每秒发新行；电脑上滚动显示，浏览器 http://<电脑IP>:${t.port}/ 也能看）。再按一次停。"
+                                val report = buildString {
+                                    t?.let { tt ->
+                                        val r = runCatching { io.github.gcbond.openhc.diagnostics.RemoteUpload.uploadReport(this@MainActivity, tt) }
+                                        appendLine(if (r.isSuccess) "电脑：" + r.getOrThrow() else "电脑报告没发出去：${r.exceptionOrNull()?.message}")
+                                    }
+                                    s?.let { ss ->
+                                        val r = runCatching { io.github.gcbond.openhc.diagnostics.ServerUpload.uploadReport(this@MainActivity, ss) }
+                                        appendLine(if (r.isSuccess) "服务器：" + r.getOrThrow() else "服务器报告没发出去：${r.exceptionOrNull()?.message}")
+                                    }
+                                }.trim()
+                                io.github.gcbond.openhc.diagnostics.RemoteUpload.startLive(t, s) { _ -> }
+                                "报告：$report\n实时日志开始（每秒发新行）。再按一次停。"
                             }
                         }
                     },
@@ -1317,6 +1393,109 @@ class MainActivity : AppCompatActivity() {
             "热点：${io.github.gcbond.openhc.diagnostics.RemoteDebug.hotspot()}"
         })
     }
+
+    private var btFwDialog: android.app.AlertDialog? = null
+
+    /**
+     * 「车机蓝牙组件」（E01）：把补丁版 gocsdk 永久装进 /system/bin/gocsdk（照 GeekPlay），或恢复原车版。
+     * 见 `platform/bluetooth/E01BtPermanent.kt`。装 / 恢复都先弹确认；每一步的 sha256 核对和失败回滚都在脚本里。
+     */
+    private fun showBtFirmware() {
+        if (btFwDialog?.isShowing == true) return
+        val text = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            text = "正在查…"
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(text) }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), 0, dp(8), dp(8))
+            addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(300)))
+        }
+        val perm = io.github.gcbond.openhc.platform.bluetooth.E01BtPermanent
+        fun refresh() {
+            lifecycleScope.launch {
+                val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    runCatching { perm.describe(this@MainActivity) }.getOrElse { "读不到：${it.javaClass.simpleName}：${it.message}" }
+                }
+                if (btFwDialog?.isShowing == true) text.text = out
+            }
+        }
+        fun confirm(title: String, body: String, action: () -> String) {
+            android.app.AlertDialog.Builder(this@MainActivity)
+                .setTitle(title)
+                .setMessage(body)
+                .setPositiveButton("确定") { _, _ ->
+                    text.text = "正在做（20～60 秒，别关应用）…"
+                    lifecycleScope.launch {
+                        val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { runCatching { action() }.getOrElse { "出错：${it.javaClass.simpleName}：${it.message}" } }
+                        if (btFwDialog?.isShowing == true) text.text = out
+                        // 装了就按永久模式走、恢复了就回到临时替换：让桥重新判断并起来。
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            runCatching { io.github.gcbond.openhc.platform.bluetooth.E01BtBridge.startIfE01(this@MainActivity) }
+                        }
+                        refresh()
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+        btFwDialog = android.app.AlertDialog.Builder(this)
+            .setTitle("车机蓝牙组件（永久安装 / 恢复）")
+            .setView(column)
+            .setNegativeButton(getString(R.string.action_back), null)
+            .create()
+        btFwDialog?.apply {
+            setOnShowListener { d ->
+                val bar = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                for ((label, work) in listOf<Pair<String, () -> Unit>>(
+                    "刷新" to { { refresh() } },
+                    "永久安装" to {
+                        {
+                            confirm(
+                                "永久安装补丁版车机蓝牙组件？",
+                                "会把本应用带的补丁版 gocsdk 写进 /system/bin/gocsdk（先备份到 gocsdk.original，每一步核对 sha256，失败自动回滚）。" +
+                                    "装好以后开机就是补丁版，不用每次临时替换；蓝牙电话、音乐和原车一样，另外多一个给本应用用的拨号口。\n\n" +
+                                    "要恢复随时回到这里点「恢复原车」。车机蓝牙会断几秒。继续？",
+                            ) { perm.install(this@MainActivity).let { describeResult(it) } }
+                        }
+                    },
+                    "恢复原车" to {
+                        {
+                            confirm("恢复原车版 gocsdk？", "用 /system/bin/gocsdk.original 覆盖回去，核对 sha256 后重启车机蓝牙服务；之后无线连接回到临时替换的方式。继续？") {
+                                perm.restore(this@MainActivity).let { describeResult(it) }
+                            }
+                        }
+                    },
+                )) {
+                    bar.addView(Button(this@MainActivity).apply {
+                        this.text = label
+                        textSize = 13f
+                        setPadding(dp(12), 0, dp(12), 0)
+                        setOnClickListener { work() }
+                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+                }
+                column.addView(bar, 1)
+                Touch.decorate(btFwDialog!!.window!!.decorView)
+            }
+            setOnDismissListener { btFwDialog = null }
+            show()
+        }
+        refresh()
+    }
+
+    private fun describeResult(r: io.github.gcbond.openhc.platform.bluetooth.E01BtPermanent.Result): String =
+        buildString {
+            appendLine("${r.action}：${if (r.ok) "成功" else "失败"}（rc=${r.rc}）  阶段：${r.stage} ${r.detail}")
+            appendLine("脚本输出：${r.output.take(600)}")
+        }
 
     /** 车机网卡的 IPv4 地址（「传到电脑」窗口显示用；后台线程更新，界面线程只读）。 */
     @Volatile

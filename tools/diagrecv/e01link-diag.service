@@ -1,0 +1,23 @@
+# E01Link 诊断接收（车主自己的服务器）。用法：
+#   1. recv.py 放到 /opt/e01link-diag/，口令写到 /opt/e01link-diag/token（一行）；收到的文件落 /var/lib/e01link-diag
+#   2. HTTPS：certbot 给域名申请 Let's Encrypt 证书（下面两行路径改成你的域名）；不要 HTTPS 就把 --cert/--key 删掉，应用里填 http://
+#   3. cp e01link-diag.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now e01link-diag
+#   4. 防火墙放行 TCP 8787。应用「诊断 → 导出到电脑/服务器」里填 https://<域名>:8787/upload + 口令，
+#      先点「信任服务器证书」（安卓 5.1 不认 Let's Encrypt 的根），再「保存服务器」看它说 pong。
+[Unit]
+Description=E01Link diagnostics receiver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/e01link-diag/recv.py --no-discover --token-file /opt/e01link-diag/token --out /var/lib/e01link-diag --cert /etc/letsencrypt/live/example.com/fullchain.pem --key /etc/letsencrypt/live/example.com/privkey.pem
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+StateDirectory=e01link-diag
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadOnlyPaths=/etc/letsencrypt /opt/e01link-diag
+
+[Install]
+WantedBy=multi-user.target

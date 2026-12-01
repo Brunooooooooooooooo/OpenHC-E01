@@ -178,11 +178,15 @@ internal object RemoteUpload {
         }
     }
 
-    /** 实时日志的一次会话：一条线程盯日志文件，每秒把新行发给电脑；[stop] 关掉。 */
-    class LiveSession(val target: Target, private val onStatus: (String) -> Unit) {
+    /**
+     * 实时日志的一次会话：一条线程盯日志文件，每秒把新行发出去；[stop] 关掉。
+     * 发给电脑（[target]，UDP 找到 / 手填的那个）和 / 或车主的服务器（[server]，见 [ServerUpload]），两边至少有一个。
+     */
+    class LiveSession(val target: Target?, val server: ServerUpload.Endpoint?, private val onStatus: (String) -> Unit) {
         private val stopped = AtomicBoolean(false)
         private val session = Integer.toHexString((System.nanoTime() % 0xFFFFFFFFL).toInt())
         private val thread: Thread
+        val label: String = listOfNotNull(target?.display, server?.url).joinToString(" + ").ifEmpty { "（没有目的地）" }
 
         @Volatile
         var sent: Int = 0
@@ -207,8 +211,8 @@ internal object RemoteUpload {
             var offset = 0L
             var partial = StringBuilder()
             var announced = false
-            onStatus("实时日志 → ${target.display}（会话 $session）")
-            note(target, "E01Link ${BuildConfig.VERSION_NAME} 开始实时日志（会话 $session）")
+            onStatus("实时日志 → $label（会话 $session）")
+            noteAll("E01Link ${BuildConfig.VERSION_NAME} 开始实时日志（会话 $session）")
             while (!stopped.get()) {
                 try {
                     val current = LogRecorder.currentFile()
@@ -256,15 +260,40 @@ internal object RemoteUpload {
                     return
                 }
             }
-            note(target, "E01Link 实时日志结束（会话 $session，共 $sent 行）")
+            noteAll("E01Link 实时日志结束（会话 $session，共 $sent 行）")
             onStatus("实时日志已停：共发了 $sent 行")
+        }
+
+        private fun noteAll(text: String) {
+            target?.let { note(it, text) }
+            server?.let { ServerUpload.note(it, text) }
         }
 
         private fun send(lines: List<String>) {
             val body = lines.filter { it.isNotBlank() }.joinToString("\n")
             if (body.isEmpty()) return
-            val (code, text) = http(target, "/live?s=$session", "POST", body.toByteArray(Charsets.UTF_8))
-            if (code != 200) throw java.io.IOException("HTTP $code ${text.take(60)}")
+            var failure: java.io.IOException? = null
+            // 两边各发各的：一边挂了不影响另一边，但要把错报出来（界面显示 lastError，2 秒后重试）。
+            target?.let {
+                try {
+                    val (code, text) = http(it, "/live?s=$session", "POST", body.toByteArray(Charsets.UTF_8))
+                    if (code != 200) throw java.io.IOException("电脑 HTTP $code ${text.take(60)}")
+                } catch (e: java.io.IOException) {
+                    failure = e
+                }
+            }
+            server?.let {
+                try {
+                    ServerUpload.sendLines(it, session, lines)
+                } catch (e: java.io.IOException) {
+                    if (failure == null) failure = e
+                }
+            }
+            if (failure != null) {
+                // 发成功的那一边已经拿到了这几行；失败这边下一轮不会重发（offset 已前进），只记错。
+                lastError = failure.message
+                throw failure
+            }
             sent += lines.size
             lastError = null
         }
@@ -275,9 +304,9 @@ internal object RemoteUpload {
     var live: LiveSession? = null
         private set
 
-    fun startLive(target: Target, onStatus: (String) -> Unit): LiveSession {
+    fun startLive(target: Target?, server: ServerUpload.Endpoint?, onStatus: (String) -> Unit): LiveSession {
         live?.stop()
-        return LiveSession(target, onStatus).also { live = it }
+        return LiveSession(target, server, onStatus).also { live = it }
     }
 
     fun stopLive() {

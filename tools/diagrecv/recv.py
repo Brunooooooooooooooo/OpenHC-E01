@@ -18,6 +18,15 @@ Usage:
   python recv.py --port 9000 --discover 9001 --out D:\\diag
   python recv.py --no-discover       # don't answer broadcasts (type the PC IP in the app instead)
 
+As the owner's own server (the app's 「导出到电脑/服务器」 has a server section: URL + token, works over the internet):
+  python recv.py --no-discover --token SECRET --out /srv/diag
+  python recv.py --no-discover --token SECRET --cert fullchain.pem --key privkey.pem   # HTTPS, e.g. Let's Encrypt
+  (run it under systemd / a process supervisor and open the TCP port)
+The app POSTs to any path with X-E01Link-Token / X-E01Link-Kind (report|live|note) / X-E01Link-Name / X-E01Link-Session
+headers and the raw body; GET <url>/ping must answer 200. With --token every request must carry the token
+(header X-E01Link-Token or ?token=). Android 5.1 does not trust Let's Encrypt's root: in the app press
+「信任服务器证书」 once (it pins that server's leaf certificate fingerprint).
+
 Networking: the car and this PC must be on the same LAN. Either the PC joins the head unit's hotspot, or both are
 on the car's TBox network / a phone hotspot. The PC firewall must allow UDP 8788 and TCP 8787 (Windows asks the
 first time; tick both private and public).
@@ -30,6 +39,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -39,6 +49,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DISCOVER_MAGIC = "E01LINK_DISCOVER"
 REPLY_PREFIX = "E01LINK_RECV"
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+TOKEN = None  # set from --token; every request must present it
 
 state_lock = threading.Lock()
 live_sessions = {}  # session id -> {"lines": [...], "name": ..., "last": ts}
@@ -89,10 +100,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _authorized(self, parsed):
+        """With --token: header X-E01Link-Token or ?token= must match (401 otherwise). /ping stays open."""
+        if TOKEN is None or urllib.parse.urlsplit(self.path).path.endswith("/ping"):
+            return True
+        presented = self.headers.get("X-E01Link-Token", "") or urllib.parse.parse_qs(parsed.query).get("token", [""])[0]
+        return bool(presented) and presented == TOKEN
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        if path in ("/", "/index.html"):
+        if not self._authorized(parsed):
+            self._text(401, "token required")
+        elif path in ("/", "/index.html"):
             self._text(200, INDEX_HTML, "text/html; charset=utf-8")
         elif path == "/tail":
             query = urllib.parse.parse_qs(parsed.query)
@@ -124,15 +144,34 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        if not self._authorized(parsed):
+            self._text(401, "token required")
+            return
         query = urllib.parse.parse_qs(parsed.query)
         body = self._body()
         if body is None:
             return
-        if path == "/upload":
-            self._upload(body, query)
-        elif path == "/live":
-            self._live(body, query)
-        elif path == "/note":
+        # The app's server mode (ServerUpload.kt) posts to one URL and says what it is in a header; honour that first.
+        kind = self.headers.get("X-E01Link-Kind", "")
+        header_query = {}
+        if self.headers.get("X-E01Link-Name"):
+            header_query["name"] = [self.headers["X-E01Link-Name"]]
+        if self.headers.get("X-E01Link-Session"):
+            header_query["s"] = [self.headers["X-E01Link-Session"]]
+        merged = dict(query)
+        merged.update(header_query)
+        # header wins over path (the app posts everything to one configured URL)
+        if kind in ("report", "live", "note"):
+            route = kind
+        else:
+            route = {"/upload": "report", "/live": "live", "/note": "note"}.get(path, "")
+        if kind and not route:
+            self._text(400, "unknown X-E01Link-Kind")
+        elif route == "report":
+            self._upload(body, merged)
+        elif route == "live":
+            self._live(body, merged)
+        elif route == "note":
             self._note(body, query)
         else:
             self._text(404, "not found")
@@ -256,7 +295,16 @@ def main():
     parser.add_argument("--discover", type=int, default=8788, help="UDP 发现端口；应用往这里广播")
     parser.add_argument("--no-discover", action="store_true", help="不回应广播")
     parser.add_argument("--out", default="received", help="收到的文件放哪")
+    parser.add_argument("--token", default=None, help="当服务器用时：口令（应用里填一样的）；不带 = 不校验")
+    parser.add_argument("--token-file", default=None, help="口令从文件读（一行；systemd 用，口令不进命令行）")
+    parser.add_argument("--cert", default=None, help="HTTPS 证书（PEM，如 Let's Encrypt 的 fullchain.pem）")
+    parser.add_argument("--key", default=None, help="HTTPS 私钥（PEM）")
     args = parser.parse_args()
+    global TOKEN
+    TOKEN = args.token
+    if args.token_file:
+        with open(args.token_file, encoding="utf-8") as f:
+            TOKEN = f.read().strip()
 
     out_dir = os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
@@ -267,13 +315,22 @@ def main():
         sys.stdout.flush()
         return 2
     server.out_dir = out_dir
+    scheme = "http"
+    if args.cert and args.key:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(args.cert, args.key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+    elif args.cert or args.key:
+        print("--cert 和 --key 要一起给")
+        return 2
 
     print("E01Link 诊断接收已启动")
-    print("  HTTP   : http://127.0.0.1:%d/   （浏览器里看实时日志和收到的报告）" % args.port)
+    print("  %s   : %s://127.0.0.1:%d/   （浏览器里看实时日志和收到的报告）" % (scheme.upper(), scheme, args.port))
     for ip in local_addresses():
-        print("  车机填 : %s:%d" % (ip, args.port))
+        print("  车机填 : %s://%s:%d/upload%s" % (scheme, ip, args.port, "（口令 %s）" % args.token if args.token else ""))
     print("  文件   : %s" % out_dir)
-    print("  等车机连上来（应用：诊断 → 传到电脑）。Ctrl+C 退出。")
+    print("  等车机连上来（应用：诊断 → 导出到电脑/服务器）。Ctrl+C 退出。")
     sys.stdout.flush()
 
     if not args.no_discover:
