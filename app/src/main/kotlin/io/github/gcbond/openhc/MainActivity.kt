@@ -1663,6 +1663,8 @@ private lateinit var projectionPausedCard: LinearLayout
         sb.appendLine("第一帧: ${s.firstFrame}")
         sb.appendLine("通知: ${s.notice}")
         sb.appendLine("尝试次数: ${s.attempt}")
+        sb.appendLine("自动救口: 本次进程已用 ${io.github.gcbond.openhc.platform.usb.E01UsbRecovery.autoKicks}/${io.github.gcbond.openhc.platform.usb.E01UsbRecovery.MAX_AUTO_KICKS} 次；最近一次：${io.github.gcbond.openhc.platform.usb.E01UsbRecovery.lastAutoText ?: "无"}")
+        sb.appendLine("数据口供电开关: ${io.github.gcbond.openhc.platform.usb.E01UsbWatch.powerState ?: "读不到"}")
         sb.appendLine()
         sb.appendLine("═══ 无线连接状态 ═══")
         sb.appendLine("阶段: ${w.phase}")
@@ -2146,9 +2148,11 @@ private lateinit var projectionPausedCard: LinearLayout
      */
     private fun e01UsbHint(): String {
         if (!e01Features()) return ""
-        val tree = io.github.gcbond.openhc.platform.usb.E01UsbWatch.tree ?: return ""
-        if (io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged().isNotEmpty()) return ""
-        return "\n（车机在 USB 口上什么都没认出来。如果刚才弹过「USB过电保护」，这个口被车机断过电：点诊断页的「USB」→「恢复 USB 口」，" +
+        val auto = io.github.gcbond.openhc.platform.usb.E01UsbRecovery.lastAutoText
+        val autoLine = auto?.let { "\n（$it）" } ?: ""
+        val tree = io.github.gcbond.openhc.platform.usb.E01UsbWatch.tree ?: return autoLine
+        if (io.github.gcbond.openhc.platform.usb.E01UsbWatch.plugged().isNotEmpty()) return autoLine
+        return autoLine + "\n（车机在 USB 口上什么都没认出来。如果刚才弹过「USB过电保护」，这个口被车机断过电：点诊断页的「USB」→「恢复 USB 口」，" +
             "会由轻到重做断电再上电、复位端口、重新探测集线器，认出就停；最后按集线器说的给结论（是数据线没接上，还是内核放弃了这个口）。不用重启车机。）"
     }
 

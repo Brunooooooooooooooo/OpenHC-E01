@@ -36,6 +36,11 @@ object E01UsbWatch {
     var tree: List<String>? = null
         private set
 
+    /** 最近一次读到的供电开关状态（`usb1(otg_peripheral)=… usb2(host_peripheral)=…`）；连接调度判断「口被过电保护断着」用。 */
+    @Volatile
+    var powerState: String? = null
+        private set
+
     /** 车机熄屏 / 关机时置 true：巡检不再发 root 命令（停车后每 2 秒两条命令、进程一直在跑）；亮屏后恢复。 */
     @Volatile
     var paused: Boolean = false
@@ -136,6 +141,7 @@ object E01UsbWatch {
                         continue
                     }
                     val state = E01RootShell.execute(POWER_COMMAND).second.trim()
+                    powerState = state
                     if (state != lastState) {
                         Log.i(TAG, "车主口供电开关（过电保护断/放的就是它）：${lastState ?: "？"} → ${state.ifEmpty { "读不到" }}")
                         lastState = state

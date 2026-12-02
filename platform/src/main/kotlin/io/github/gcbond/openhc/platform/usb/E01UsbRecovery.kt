@@ -29,11 +29,95 @@ object E01UsbRecovery {
     /** 上电后给内核多久认设备。 */
     const val SETTLE_MILLIS = 3_000L
 
+    /** 上电后等认设备时多久看一次（认出就停，不等满）。 */
+    private const val SETTLE_POLL_MILLIS = 300L
+
     class Outcome(val text: String, val plugged: List<String>, val steps: Int) {
         val recovered: Boolean get() = plugged.isNotEmpty()
     }
 
-    fun recover(context: Context?, allowReprobe: Boolean = true, cutMillis: Long = E01UsbProtect.CUT_MILLIS, ports: List<Int> = listOf(E01UsbHub.DATA_PORT)): Outcome {
+    /**
+     * 连接调度自动「救口」（[autoKick]）这次进程里做了几次；上限 [MAX_AUTO_KICKS] 和原车「USB过电保护」弹窗次数一样是 3，
+     * 投屏成功一次就清零（[noteProjectionStarted]）。连着 3 次都没救回来就不再自动动口，留给车主按「恢复 USB 口」或拔插。
+     */
+    const val MAX_AUTO_KICKS = 3
+
+    @Volatile
+    var autoKicks: Int = 0
+        private set
+
+    /** 最近一次自动救口的结论（一句话）：界面「等手机」的提示和诊断报告带它；投屏成功后清掉。 */
+    @Volatile
+    var lastAutoText: String? = null
+        private set
+
+    /** 正在恢复（手动或自动，谁先来谁做，另一个不插队）。 */
+    private val inFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    val busy: Boolean get() = inFlight.get()
+
+    /**
+     * 连接调度现在能不能自动救口：是 E01（有 root 通道）、没在恢复中、这次进程里没用完、车主 30 秒内没按过「恢复 USB 口」
+     * （手动那套自己会断电再上电，别叠在一起）。
+     */
+    fun canAutoKick(): Boolean =
+        !inFlight.get() && autoKicks < MAX_AUTO_KICKS &&
+            System.currentTimeMillis() - E01UsbWatch.manualRecoverAt > E01UsbWatch.MANUAL_LOCKOUT_MILLIS &&
+            E01RootShell.isAvailable()
+
+    /**
+     * 连接调度用的自动救口（2026-12-02 实车定的）：手机在「等它切成 USB 网卡」时从总线上消失，或者等手机时口的供电被车机的
+     * 过电保护断着，不用车主去诊断页按「恢复 USB 口」——只动数据口，断电再上电 → 救口，不做重新探测集线器。
+     * [guard] 回 true 表示手机已经出现（不管什么状态）：之后不再动口，免得复位端口切在手机切换中间。
+     */
+    fun autoKick(context: Context, why: String, guard: (() -> Boolean)? = null): Outcome {
+        autoKicks++
+        Log.w(TAG, "自动救口（第 $autoKicks 次，上限 $MAX_AUTO_KICKS）：$why")
+        val outcome = recover(context, allowReprobe = false, guard = guard)
+        val verdict = when {
+            outcome.plugged.any { it.startsWith("手机") } -> "已自动断电再上电（$why）：手机重新出现了"
+            outcome.recovered -> "已自动断电再上电（$why）：认出 ${outcome.plugged.joinToString(" | ")}"
+            else -> "已自动断电再上电（$why）：没认出——${verdictOf(outcome.text)}"
+        }
+        lastAutoText = verdict
+        Log.w(TAG, "自动救口结果：$verdict")
+        return outcome
+    }
+
+    /** 投屏成功一次：自动救口的次数和结论清零。 */
+    fun noteProjectionStarted() {
+        autoKicks = 0
+        lastAutoText = null
+    }
+
+    /**
+     * [guard]：手机已经出现就回 true。第 1 步认出设备（或 guard 说手机在了）就停；没认出时每做下一步之前先问一次，
+     * 真（手机刚枚举出来、正在切换）就不做了，按认出收工——自动救口和连接调度一起用时有这一手。
+     */
+    fun recover(
+        context: Context?,
+        allowReprobe: Boolean = true,
+        cutMillis: Long = E01UsbProtect.CUT_MILLIS,
+        ports: List<Int> = listOf(E01UsbHub.DATA_PORT),
+        guard: (() -> Boolean)? = null,
+    ): Outcome {
+        if (!inFlight.compareAndSet(false, true)) {
+            return Outcome("已有一次恢复 USB 口在进行，这次不插队。", E01UsbWatch.plugged(), 0)
+        }
+        try {
+            return recoverLocked(context, allowReprobe, cutMillis, ports, guard)
+        } finally {
+            inFlight.set(false)
+        }
+    }
+
+    private fun recoverLocked(
+        context: Context?,
+        allowReprobe: Boolean,
+        cutMillis: Long,
+        ports: List<Int>,
+        guard: (() -> Boolean)?,
+    ): Outcome {
         val sb = StringBuilder()
         var step = 0
         // 只动车机的数据口 usb2（和供电开关断着的口）；usb1 一整天没见过设备，不再去碰它。
@@ -51,11 +135,14 @@ object E01UsbRecovery {
             val r = E01UsbProtect.powerCycle(p, cutMillis)
             sb.appendLine("  ${r.port.name}（${r.port.hubPort}）断电再上电：${r.detail}")
         }
-        val plugged1 = settle()
-        sb.appendLine("  上电 ${SETTLE_MILLIS / 1000} 秒后车主口上认出的设备：${show(plugged1)}")
-        if (plugged1.isNotEmpty()) return finish(sb, plugged1, step, "断电再上电后认出来了")
+        val plugged1 = settle(guard)
+        val seen1 = if (plugged1.isNotEmpty()) plugged1 else refresh()
+        sb.appendLine("  上电 ${SETTLE_MILLIS / 1000} 秒后车主口上认出的设备：${show(seen1)}")
+        if (seen1.isNotEmpty()) return finish(sb, seen1, step, "断电再上电后认出来了")
 
         // 2. 集线器那边：清变化位、重新给口供电、有连接没启用就复位。类型 B（过流后集线器把口的供电位清 0、挂着过流变化位）是这一步。
+        //    手机刚刚枚举出来（正在切成 USB 网卡）就不做：复位端口会切在它切换中间。
+        if (guard?.invoke() == true) return finish(sb, listOf("手机（刚出现，不再动口）"), 1, "断电再上电后认出来了")
         step = 2
         val status1 = context?.let { E01UsbHub.status(it, targets) }.orEmpty()
         sb.appendLine("  集线器现在的说法：")
@@ -72,7 +159,8 @@ object E01UsbRecovery {
             sb.appendLine("  没有集线器小工具，跳过这一步。")
         }
 
-        // 3. 让内核重新探测集线器（usbres 做，会核对 TBox 的 devnum）。
+        // 3. 让内核重新探测集线器（usbres 做，会核对 TBox 的 devnum）。手机在了就不做（会把手头这次切换切掉）。
+        if (guard?.invoke() == true) return finish(sb, listOf("手机（刚出现，不再动口）"), 2, "手机已经出现，不再动口")
         if (allowReprobe && context != null) {
             sb.appendLine("  还没认出：让内核重新探测整个集线器（TBox、车机网络会断几秒）…")
             sb.appendLine(E01UsbHub.reprobe(context))
@@ -117,13 +205,37 @@ object E01UsbRecovery {
 
     private fun show(plugged: List<String>) = if (plugged.isEmpty()) "没有" else plugged.joinToString(" | ")
 
-    private fun settle(): List<String> {
-        try {
-            Thread.sleep(SETTLE_MILLIS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+    /** 不带守卫：等满再认（巡检自动恢复、手动恢复用）。 */
+    private fun settle(): List<String> = settle(null)
+
+    /**
+     * 上电后最多等 [SETTLE_MILLIS]，每 [SETTLE_POLL_MILLIS] 认一次；认出设备、或 [guard] 说手机在了就提前返回
+     * （认出的设备列表可能还是空的——手机刚枚举、还没进设备树——调用方按 guard 再判一次）。
+     */
+    private fun settle(guard: (() -> Boolean)?): List<String> {
+        val until = System.currentTimeMillis() + SETTLE_MILLIS
+        while (true) {
+            val left = until - System.currentTimeMillis()
+            if (left <= 0) break
+            try {
+                Thread.sleep(minOf(SETTLE_POLL_MILLIS, left))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+            if (guard?.invoke() == true) break
+            val plugged = refresh()
+            if (plugged.isNotEmpty()) return plugged
         }
         return refresh()
+    }
+
+    /** 结论：有「结论：」段就取那一段（去掉缩进），没有就取最后一行。 */
+    private fun verdictOf(text: String): String {
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val at = lines.indexOfLast { it.startsWith("结论") }
+        val picked = if (at >= 0) lines.drop(at) else lines.takeLast(1)
+        return picked.joinToString(" ") { it.removePrefix("结论：").removePrefix("结论:").trim() }.ifEmpty { "没认出" }
     }
 
     /** 巡检每 2 秒才看一次设备树；这里立刻看一次并记进巡检的快照。 */

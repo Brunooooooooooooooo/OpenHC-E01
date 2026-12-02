@@ -28,6 +28,9 @@ import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.media.VideoStats
 import io.github.gcbond.openhc.platform.net.VpnConsent
+import io.github.gcbond.openhc.platform.usb.E01UsbHub
+import io.github.gcbond.openhc.platform.usb.E01UsbRecovery
+import io.github.gcbond.openhc.platform.usb.E01UsbWatch
 import io.github.gcbond.openhc.platform.usb.PhoneUsbMode
 import io.github.gcbond.openhc.platform.usb.UsbDescriber
 import io.github.gcbond.openhc.platform.usb.UsbStage
@@ -342,6 +345,7 @@ class ConnectionController(context: Context) {
 
         val grace = UsbAutoConnectPolicy.permissionGraceMs(UsbAutoConnect.isEnabled(app), settings.usbAttachAccepted)
         val current = Attempt(++attemptCounter, identity, config, grace)
+        current.paired = trustStore.peerCount > 0
         attempt = current
         inputTarget = current
         Log.i(
@@ -433,6 +437,27 @@ class ConnectionController(context: Context) {
         /** 等切换时手机已经连续拔下够久：拔线重插的要求已经满足，下一次不用再等。 */
         var replugSatisfied = false
 
+        /** 有线会话在等手机插线（还没发 carInfo）。 */
+        var waitingForPhone = false
+
+        /** 这次插入发 carInfo 的时刻（毫秒）：判断「手机多久没反应」。 */
+        var carInfoAt = 0L
+
+        /** 这台手机已经配对过（信任库里有它）：发 carInfo 后手机不该再等确认。 */
+        var paired = false
+
+        /** 这次连接里自动救口已经做过（一次连接最多一次）。 */
+        var kickTried = false
+
+        /** 自动救口正在后台做（断电再上电、救口要几秒）。 */
+        @Volatile
+        var kickRunning = false
+
+        var portWatchRunning = false
+
+        /** 数据口的供电开关连着几轮读到断着（巡检 2 秒一轮）。 */
+        var cutRounds = 0
+
         /**
          * 协议线程建、调度线程收尾时关，两边都在 [decoderLock] 里改。收尾在关执行器之前就置了 [tearingDown]：
          * 执行器关闭超时、强行放弃时协议线程可能还在建解码器，靠这把锁保证建了的一定被收尾关掉，收尾之后不再建。
@@ -520,10 +545,14 @@ class ConnectionController(context: Context) {
             is SessionEvent.DeviceSessionReady -> CarHome.onDeviceSessionReady()
             SessionEvent.ProjectionPaused -> CarHome.onProjectionPaused("有线 #${current.id}")
             // 投屏一起来就向手机要一次音频元数据授权（514）：手机同意后播放状态一变就发 515。
-            is SessionEvent.VideoStarted -> if (!current.mediaRequested) {
-                current.mediaRequested = true
-                current.runner.submit { current.session.requestAudioMetadata() }
-                Log.i(TAG, "[${current.id}] 投屏开始，向手机请求音频元数据授权（514 RequestAAData=7）；手机可能弹授权确认")
+            is SessionEvent.VideoStarted -> {
+                // 投屏起来了：自动救口的次数清零（下次插线又是满额 3 次）。
+                E01UsbRecovery.noteProjectionStarted()
+                if (!current.mediaRequested) {
+                    current.mediaRequested = true
+                    current.runner.submit { current.session.requestAudioMetadata() }
+                    Log.i(TAG, "[${current.id}] 投屏开始，向手机请求音频元数据授权（514 RequestAAData=7）；手机可能弹授权确认")
+                }
             }
             // 曲目信息 → 仪表音乐卡片（设置里关着就只记日志）。
             is SessionEvent.MediaInfoChanged -> io.github.gcbond.openhc.instrument.ClusterMediaFeed.onMediaInfo(event.info, "有线 #${current.id}")
@@ -571,8 +600,13 @@ class ConnectionController(context: Context) {
         ) {
             current.carInfoMaybeSent = true
         }
+        val wasWaitingForSwitch = current.waitingForSwitch
         current.waitingForSwitch = state is WiredState.WaitingForPhoneSwitch
+        if (current.waitingForSwitch && !wasWaitingForSwitch) current.carInfoAt = SystemClock.elapsedRealtime()
+        current.waitingForPhone = state is WiredState.WaitingForPhone
+        if (current.waitingForPhone) current.cutRounds = 0
         if (current.waitingForSwitch) watchUnplugWhileSwitching(current)
+        if (current.waitingForPhone || current.waitingForSwitch) watchPortWhileWaiting(current)
         if (state is WiredState.Ended) {
             current.wiredEnded = true
             current.replugRequired = state.replugRequired
@@ -599,17 +633,134 @@ class ConnectionController(context: Context) {
                 val now = SystemClock.elapsedRealtime()
                 current.switchAbsence.update(phonePresent(), now)
                 if (current.switchAbsence.awayFor(now) >= REPLUG_ABSENT_MS) {
+                    // 2026-12-02 实车：发完 carInfo 手机掉下去切换，却再也没回来（口过流保护动了）。先自动救口，救完再收尾。
+                    if (!current.kickTried && E01UsbRecovery.canAutoKick()) {
+                        kickPort(current, "等手机切成 USB 网卡时手机消失了 ${REPLUG_ABSENT_MS / 1000} 秒")
+                        handler.postDelayed(this, GATE_POLL_MS)
+                        return
+                    }
+                    if (current.kickRunning) {
+                        handler.postDelayed(this, GATE_POLL_MS)
+                        return
+                    }
                     current.switchWatchRunning = false
-                    Log.i(TAG, "等手机切换时手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上：结束这次连接，重新等插线")
-                    current.replugSatisfied = true
-                    current.causes.onWiredEnded(WiredEndReason.PHONE_UNPLUGGED, null)
-                    apply(ConnectionSignal.StopRequested)
-                    teardown(current)
+                    Log.i(
+                        TAG,
+                        if (current.kickTried) "等手机切换时手机消失 ${REPLUG_ABSENT_MS / 1000} 秒以上，自动救口后也没回来：结束这次连接，重新等插线"
+                        else "等手机切换时手机已拔下 ${REPLUG_ABSENT_MS / 1000} 秒以上：结束这次连接，重新等插线",
+                    )
+                    finishStalled(current)
                     return
                 }
                 handler.postDelayed(this, GATE_POLL_MS)
             }
         })
+    }
+
+    /** 等切换卡死后收掉这次连接：手机离开的时间算作已满足拔线重插，马上开下一次等插线（手机救回来了就会自动再发 carInfo）。 */
+    private fun finishStalled(current: Attempt) {
+        if (current !== attempt || current.finished || current.tearingDown) return
+        current.replugSatisfied = true
+        current.causes.onWiredEnded(WiredEndReason.PHONE_UNPLUGGED, null)
+        apply(ConnectionSignal.StopRequested)
+        teardown(current)
+    }
+
+    /**
+     * 等手机（还没发 carInfo）或等切换时，盯数据口的供电开关：车机「USB 过电保护」会把口断掉（原车 popview 弹窗的「关」，
+     * 弹过三次之后再断就不弹了），这期间手机根本枚举不出来。巡检的自动恢复在这种情况下不动（连接进行中），这里自己救：
+     * - 等手机：开关连着 3 轮（6 秒）断着、口上一个设备都没有 → 自动救口。手机回来了有线会话自己接着发 carInfo；
+     * - 等切换：发 carInfo 已满 [SILENT_AFTER_CAR_INFO_MS]、手机还在却不切换、开关断着 2 轮、手机配对过（不存在等用户点确认）→
+     *   自动救口，救完重开一次连接（有线会话对重新枚举回来的普通状态手机不理，见 [watchUnplugWhileSwitching]）。
+     * 2026-12-02 实车：车主按「恢复 USB 口」后车机认出手机、手机上流转图标都出来了，切网卡那一下口又被断，
+     * 手机从此不回来，车主只能再按一次恢复。
+     * 两个条件都要集线器点头（[portInTrouble]：口供电位没了、挂着过流变化位、还报过流、有连接没启用）才动手——
+     * 手机正常接入后供电开关也会一直读 off（11-30 17:50 整个会话都是），光看开关会在车主正要插线时断电。
+     */
+    private fun watchPortWhileWaiting(current: Attempt) {
+        if (current.portWatchRunning) return
+        current.portWatchRunning = true
+        handler.post(object : Runnable {
+            override fun run() {
+                if (current.finished || current.tearingDown || (!current.waitingForPhone && !current.waitingForSwitch)) {
+                    current.portWatchRunning = false
+                    return
+                }
+                if (current.kickTried || current.kickRunning || !E01UsbRecovery.canAutoKick()) {
+                    handler.postDelayed(this, PORT_WATCH_MS)
+                    return
+                }
+                val cut = E01UsbWatch.cutPorts(E01UsbWatch.powerState.orEmpty()).contains("usb2")
+                val present = phonePresent()
+                val now = SystemClock.elapsedRealtime()
+                when {
+                    current.waitingForPhone -> {
+                        current.cutRounds = if (cut && !present) current.cutRounds + 1 else 0
+                        if (current.cutRounds >= CUT_ROUNDS_WAITING && portInTrouble()) {
+                            kickPort(current, "等手机时数据口的供电断着（${current.cutRounds * PORT_WATCH_MS / 1000} 秒）、口上一个设备都没有${troubleSuffix()}")
+                            current.portWatchRunning = false
+                            return
+                        }
+                    }
+                    current.waitingForSwitch && present -> {
+                        val silent = now - current.carInfoAt
+                        current.cutRounds = if (cut && silent >= SILENT_AFTER_CAR_INFO_MS) current.cutRounds + 1 else 0
+                        if (current.cutRounds >= CUT_ROUNDS_SWITCHING && current.paired && portInTrouble()) {
+                            kickPort(current, "发过 carInfo ${silent / 1000} 秒手机没反应，数据口的供电断着${troubleSuffix()}")
+                            current.portWatchRunning = false
+                            return
+                        }
+                    }
+                }
+                handler.postDelayed(this, PORT_WATCH_MS)
+            }
+        })
+    }
+
+    /** 问一次集线器数据口的状态（root，十几毫秒）；读不到 null。 */
+    private fun portStatus(): E01UsbHub.PortStatus? = try {
+        E01UsbHub.status(app, listOf(E01UsbHub.DATA_PORT)).firstOrNull { it.port == E01UsbHub.DATA_PORT && it.ok }
+    } catch (e: RuntimeException) {
+        null
+    }
+
+    /**
+     * 集线器说数据口不对劲：供电位没了、挂着过流变化位、还报过流、有连接没启用。光看供电开关不够——手机正常接入后开关也会一直读到 off
+     * （11-30 17:50 整个会话都是），集线器的 GetStatus 才是过流的铁证。读不到就当没事（宁可不救，也不在车主正要插线时断电）。
+     */
+    private fun portInTrouble(): Boolean = portStatus()?.needsRevive == true
+
+    private fun troubleSuffix(): String = portStatus()?.let { "；集线器：${it.raw}" } ?: ""
+
+    /**
+     * 自动救口（见 [E01UsbRecovery.autoKick]）：后台线程做断电再上电 → 救口，先把集线器口的状态记进日志（事后分得清是过流还是没连接）。
+     * 救完：等切换的那次连接收尾重开（新连接给重新枚举出来的手机再发 carInfo）；等手机的那次不动，有线会话自己接上。
+     */
+    private fun kickPort(current: Attempt, why: String) {
+        if (current.kickTried) return
+        current.kickTried = true
+        current.kickRunning = true
+        current.cutRounds = 0
+        val forSwitch = current.waitingForSwitch
+        Log.i(TAG, "自动救口：$why${if (forSwitch) "；救完重开一次连接" else ""}")
+        thread(name = "OpenHC-UsbKick-${current.id}", isDaemon = true) {
+            try {
+                for (line in E01UsbHub.status(app, listOf(E01UsbHub.DATA_PORT))) Log.i(TAG, "  救口前 ${line.describe().trim()}")
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "  救口前读集线器口状态出错：${e.javaClass.simpleName}")
+            }
+            val outcome = try {
+                E01UsbRecovery.autoKick(app, why) { phonePresent() }
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "自动救口出错：${e.javaClass.simpleName}：${e.message}")
+                null
+            }
+            for (line in outcome?.text?.lines()?.takeLast(8).orEmpty()) Log.i(TAG, "  $line")
+            handler.post {
+                current.kickRunning = false
+                if (outcome != null && forSwitch) finishStalled(current)
+            }
+        }
     }
 
     /** 执行器意外退出（不会有 Ended 事件）时也要能收尾：另开一个线程等它结束。 */
@@ -692,6 +843,7 @@ class ConnectionController(context: Context) {
             "第 ${current.id} 次连接已收尾：$cause；" + when {
                 !current.replugRequired -> "没有发过 carInfo"
                 replugPending -> "这次插入已经用过，要拔线等 5 秒再插"
+                current.kickTried -> "手机切网卡时掉了，自动救口后直接再试"
                 else -> "手机已经拔下够久，可以直接再插"
             },
         )
@@ -838,6 +990,18 @@ class ConnectionController(context: Context) {
         private const val REPLUG_ABSENT_MS = 5_000L
         private const val GATE_POLL_MS = 500L
         private const val WATCH_SLICE_MS = 60_000L
+
+        /** 等手机 / 等切换时多久看一次数据口的供电开关（巡检也是 2 秒读一次）。 */
+        private const val PORT_WATCH_MS = 2_000L
+
+        /** 等手机时开关连着这么多轮断着、口上没设备，才算被过电保护断的（插手机那一瞬会读 off 一两轮，12-01 的教训）。 */
+        private const val CUT_ROUNDS_WAITING = 3
+
+        /** 等切换时开关连着这么多轮断着才算（手机在、不切换、开关断着）。 */
+        private const val CUT_ROUNDS_SWITCHING = 2
+
+        /** 发 carInfo 后手机这么久还不切换才算没反应（正常 5 秒内；12-02 实车那次 29 秒都没动）。 */
+        private const val SILENT_AFTER_CAR_INFO_MS = 15_000L
 
         private const val FOREGROUND_FAILED = "前台服务启动失败"
 
