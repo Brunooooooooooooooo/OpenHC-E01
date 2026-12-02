@@ -30,4 +30,17 @@ class E01UsbWatchPluggedTest {
         assertTrue(E01UsbWatch.isPlugged("1-1.4 12d1:107e HDC Device"), "usb1 直插")
         assertTrue(E01UsbWatch.isPlugged("1-1.5 1a2b:3c4d External Hub"), "1-1.5 上换成了别的集线器也算")
     }
+
+    @Test
+    fun huaweiAnywhereCounts_xingruiLayout() {
+        // 星瑞 2021：集线器 04b8:0910，没有 1-1.2；手机插哪个口还不知道，任何一层的华为 / 荣耀设备都算
+        assertTrue(E01UsbWatch.isPlugged("1-1.1 12d1:107e HDC Device"), "1-1.1 换成手机")
+        assertTrue(E01UsbWatch.isPlugged("1-1.3.2 12d1:107e HDC Device"), "外接集线器下面")
+        assertTrue(E01UsbWatch.isPlugged("1-1.2 339b:1234 Honor Device"), "荣耀 339b")
+        assertFalse(E01UsbWatch.isPlugged("1-1.3 19d2:0303 ZTE Mobile Board"), "星锐上的 ZTE 模块不算")
+        assertFalse(E01UsbWatch.isPlugged("1-1.4 1234:0005 RNDIS Communications Device"), "星锐上的内部 RNDIS 挂在 1-1.4，不算")
+        assertFalse(E01UsbWatch.isPlugged("1-1.4 05c6:9015 RNDIS"), "RNDIS 网卡不算")
+        assertTrue(E01UsbWatch.isPlugged("1-1.4 12d1:107e HDC Device"), "ICON 的 usb1 直插手机照算")
+        assertFalse(E01UsbWatch.isPlugged("2-1.1 12d1:107e HDC Device"), "别的根集线器不算")
+    }
 }

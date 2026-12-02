@@ -766,13 +766,18 @@ private lateinit var projectionPausedCard: LinearLayout
                 }
                 diagBtBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
             }
-            // 「监听 FE35」：不拨，等手机拨进车机（补丁版守护进程的 selector 4）。手机端要先发现车机才会拨入。
-            diagBtBar.addView(Button(this).apply {
-                text = "监听 FE35"
-                textSize = if (wide) 14f else 11f
-                setPadding(dp(10), 0, dp(10), 0)
-                setOnClickListener { runListenProbe() }
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+            // 「监听 FE35」：不拨，等手机拨进车机（补丁版守护进程的 selector 4，同时开 HiCar 的 BLE 广播）。手机端要先发现车机才会拨入。
+            for ((label, selector) in listOf(
+                "监听 FE35" to io.github.gcbond.openhc.platform.bluetooth.E01BtDialer.SELECTOR_LISTEN,
+                "监听(不发广播)" to io.github.gcbond.openhc.platform.bluetooth.E01BtDialer.SELECTOR_LISTEN_PLAIN,
+            )) {
+                diagBtBar.addView(Button(this).apply {
+                    text = label
+                    textSize = if (wide) 14f else 11f
+                    setPadding(dp(10), 0, dp(10), 0)
+                    setOnClickListener { runListenProbe(selector) }
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+            }
             diagRoot.addView(diagBtBar)
         }
         val diagScroll = ScrollView(this)
@@ -1209,11 +1214,12 @@ private lateinit var projectionPausedCard: LinearLayout
     }
 
     /** 诊断页「监听 FE35」：车机侧蓝牙组件登记监听、不拨号，等手机经 FE35 拨入，30 秒后把结论写进界面和日志。 */
-    private fun runListenProbe() {
+    private fun runListenProbe(selector: Int = io.github.gcbond.openhc.platform.bluetooth.E01BtDialer.SELECTOR_LISTEN) {
+        val plain = selector == io.github.gcbond.openhc.platform.bluetooth.E01BtDialer.SELECTOR_LISTEN_PLAIN
         lifecycleScope.launch {
-            Toast.makeText(this@MainActivity, "开始监听 FE35，等手机拨入（30 秒）", android.widget.Toast.LENGTH_LONG).show()
+            Toast.makeText(this@MainActivity, "开始监听 FE35（${if (plain) "不发广播" else "发广播"}），等手机拨入（30 秒）", android.widget.Toast.LENGTH_LONG).show()
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                runCatching { io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.listen() }
+                runCatching { io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.listen(selector) }
                     .getOrElse { "监听测试出错：${it.javaClass.simpleName}：${it.message}" }
             }
             diagTextView.text = "----- 蓝牙监听测试 ${android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())} -----\n$result\n\n" + diagTextView.text
@@ -1665,6 +1671,12 @@ private lateinit var projectionPausedCard: LinearLayout
         sb.appendLine("尝试次数: ${s.attempt}")
         sb.appendLine("自动救口: 本次进程已用 ${io.github.gcbond.openhc.platform.usb.E01UsbRecovery.autoKicks}/${io.github.gcbond.openhc.platform.usb.E01UsbRecovery.MAX_AUTO_KICKS} 次；最近一次：${io.github.gcbond.openhc.platform.usb.E01UsbRecovery.lastAutoText ?: "无"}")
         sb.appendLine("数据口供电开关: ${io.github.gcbond.openhc.platform.usb.E01UsbWatch.powerState ?: "读不到"}")
+        // 这个进程里每一路声音收了多少、放出来没有（12-02 车主测了通话和导航，导出里翻不到音频日志）
+        val sound = io.github.gcbond.openhc.audio.AudioSummary.report()
+        if (sound.isNotEmpty()) {
+            sb.appendLine("声音汇总（本次进程）:")
+            sound.forEach { sb.appendLine("  $it") }
+        }
         sb.appendLine()
         sb.appendLine("═══ 无线连接状态 ═══")
         sb.appendLine("阶段: ${w.phase}")

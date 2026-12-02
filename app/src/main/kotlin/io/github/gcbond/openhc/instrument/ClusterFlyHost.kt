@@ -20,6 +20,7 @@ import io.github.gcbond.openhc.core.instrument.FlyChainLog
 import io.github.gcbond.openhc.core.instrument.FlyCommand
 import io.github.gcbond.openhc.core.instrument.FlyDisplayInfo
 import io.github.gcbond.openhc.core.instrument.FlyPhase
+import io.github.gcbond.openhc.core.instrument.PageProof
 import io.github.gcbond.openhc.core.instrument.ThreeFingerSwipeDetector
 import io.github.gcbond.openhc.core.instrument.chooseClusterDisplay
 import io.github.gcbond.openhc.core.instrument.displayLines
@@ -73,6 +74,9 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
     private var pageSentAtWallMs = 0L
 
     private var lastDebugAt = Long.MIN_VALUE
+
+/** 诊断页翻页没等到 Extraservice 的任何新行时，隔这么久补发一次（只补一次）。 */
+private val RESEND_DELAY_MILLIS = 800L
 
     /** 设置里开着「仪表飞屏」。 */
     val enabled: Boolean get() = settings.clusterFly
@@ -160,7 +164,7 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
      * 诊断页「仪表」一排按钮：不看状态机，直接发一条指令（三指广播照抄 Extraservice 的日志）。
      * 用来实车验证普通应用发的广播 Extraservice 认不认、RpcService 写不写得进去；两次之间至少隔 1 秒。
      */
-    fun debug(command: FlyCommand) {
+    fun debug(command: FlyCommand, allowResend: Boolean = true) {
         val now = SystemClock.uptimeMillis()
         if (lastDebugAt != Long.MIN_VALUE && now - lastDebugAt < ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS) {
             toast("刚才那条还没过 1 秒，稍等再按")
@@ -173,7 +177,7 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
         Log.i(TAG, "fly.debug ${command.name} $ok")
         // 翻页到底出没出去、原车接不认普通应用的广播，只有 Extraservice 的 logcat 知道：每条广播后面都抄一次。
         when (command) {
-            FlyCommand.FLY_LEFT, FlyCommand.FLY_RIGHT -> capturePageWitness(command == FlyCommand.FLY_LEFT)
+            FlyCommand.FLY_LEFT, FlyCommand.FLY_RIGHT -> capturePageWitness(command == FlyCommand.FLY_LEFT, allowResend)
             FlyCommand.NAV_ON, FlyCommand.NAV_OFF -> FlyTraceCapture.rawAfter(if (command == FlyCommand.NAV_ON) "navon" else "navoff", navSentAtWallMs) {
                 lines -> mainHandler.post { lines.forEach { Log.i(TAG, it) } }
             }
@@ -198,10 +202,19 @@ internal class ClusterFlyHost(private val activity: MainActivity, private val se
      * 翻页的见证（Extraservice 的 logcat）：诊断页按的也抄，结果按 core 的 [FlyTrace] 判定写成 `fly.extra …` 行。
      * 没有控制器（没投屏）时以前不抄，2026-12-01 实车按了三个翻页指令，导出里一条见证都没有。
      */
-    private fun capturePageWitness(left: Boolean) {
+    private fun capturePageWitness(left: Boolean, allowResend: Boolean = true) {
         val sentAt = pageSentAtWallMs
         FlyTraceCapture.captureAfter(if (left) "left" else "right", sentAt) { witness ->
             mainHandler.post {
+                // 2026-12-02 实车：17:48:21 那条 left 广播没等到 Extraservice 的任何新行（接收器没跑或没记）；补发一次再看
+                if (allowResend && witness.proof == PageProof.MISSING && lastDebugAt != Long.MIN_VALUE) {
+                    Log.i(TAG, "fly.debug 翻页见证 $witness（广播后 Extraservice 没动静），800 毫秒后补发一次")
+                    mainHandler.postDelayed({
+                        lastDebugAt = Long.MIN_VALUE
+                        debug(if (left) FlyCommand.FLY_LEFT else FlyCommand.FLY_RIGHT, allowResend = false)
+                    }, RESEND_DELAY_MILLIS)
+                    return@post
+                }
                 controller?.let { return@post }
                 Log.i(TAG, "fly.debug 翻页见证 $witness（没投屏，仪表屏上没画面，翻过去也是空的）")
             }

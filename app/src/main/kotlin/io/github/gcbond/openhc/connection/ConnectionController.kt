@@ -674,8 +674,9 @@ class ConnectionController(context: Context) {
      *   自动救口，救完重开一次连接（有线会话对重新枚举回来的普通状态手机不理，见 [watchUnplugWhileSwitching]）。
      * 2026-12-02 实车：车主按「恢复 USB 口」后车机认出手机、手机上流转图标都出来了，切网卡那一下口又被断，
      * 手机从此不回来，车主只能再按一次恢复。
-     * 两个条件都要集线器点头（[portInTrouble]：口供电位没了、挂着过流变化位、还报过流、有连接没启用）才动手——
+     * 等切换要集线器点头（[portInTrouble]：口供电位没了、挂着过流变化位、还报过流、有连接没启用）才动手——
      * 手机正常接入后供电开关也会一直读 off（11-30 17:50 整个会话都是），光看开关会在车主正要插线时断电。
+     * 等手机不要求集线器点头（0.2.29）：12-02 实车过流后集线器没报、手动恢复一次就好，光看集线器就漏了。
      */
     private fun watchPortWhileWaiting(current: Attempt) {
         if (current.portWatchRunning) return
@@ -696,7 +697,9 @@ class ConnectionController(context: Context) {
                 when {
                     current.waitingForPhone -> {
                         current.cutRounds = if (cut && !present) current.cutRounds + 1 else 0
-                        if (current.cutRounds >= CUT_ROUNDS_WAITING && portInTrouble()) {
+                        // 12-02 实车：过流后车主按「恢复 USB 口」一次就好，但自动救口没动——集线器 GetStatus 没报 needsRevive，
+                        // 只看集线器会漏。等手机时口上本来就不该有手机在，开关断着 6 秒就是被车机切了电，直接救（救错只是多一次 2 秒断电）。
+                        if (current.cutRounds >= CUT_ROUNDS_WAITING) {
                             kickPort(current, "等手机时数据口的供电断着（${current.cutRounds * PORT_WATCH_MS / 1000} 秒）、口上一个设备都没有${troubleSuffix()}")
                             current.portWatchRunning = false
                             return

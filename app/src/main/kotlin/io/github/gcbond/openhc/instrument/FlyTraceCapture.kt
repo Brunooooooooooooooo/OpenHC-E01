@@ -29,8 +29,8 @@ internal object FlyTraceCapture {
     /** 给 Extraservice 主线程跑完接收器。仍远小于主缓冲被冲掉的时间。 */
     const val CAPTURE_DELAY_MILLIS = 200L
 
-    /** 首次没抓到新行时再等一次，免得车机主线程调度慢就误判成「接收器没跑」。 */
-    const val RETRY_DELAY_MILLIS = 250L
+    /** 首次没抓到新行时再等两次（250、450 毫秒），免得车机主线程调度慢就误判成「接收器没跑」。 */
+    val RETRY_DELAYS_MILLIS = longArrayOf(250L, 450L)
 
     /** 广播时间往前留的余量：接收器可能记下的是它开始跑的时刻。 */
     const val CLOCK_TOLERANCE_MILLIS = 300L
@@ -50,9 +50,11 @@ internal object FlyTraceCapture {
             try {
                 var dump = filtered(sentAtWallMs)
                 var witness = resolve(dump)
-                if (witness.proof == PageProof.MISSING) {
+                // 2026-12-02 实车：17:48:21 那条 left 广播 277 毫秒的窗口里没抓到见证，right 15 秒后却抓到了；多看两眼
+                for (delay in RETRY_DELAYS_MILLIS) {
+                    if (witness.proof != PageProof.MISSING) break
                     try {
-                        Thread.sleep(RETRY_DELAY_MILLIS)
+                        Thread.sleep(delay)
                         dump = filtered(sentAtWallMs)
                         witness = resolve(dump)
                     } catch (_: InterruptedException) {

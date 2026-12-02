@@ -23,6 +23,7 @@ import io.github.gcbond.openhc.platform.media.AudioUsage
 import io.github.gcbond.openhc.settings.AudioPreferences
 import java.io.Closeable
 import java.util.EnumMap
+import kotlin.concurrent.thread
 
 /**
  * 一次连接的声音出口：接会话的音频回调（都在协议线程上），按数据会话里的每一路（SSRC）和它该放的通道各建一个
@@ -87,12 +88,24 @@ internal class AudioOutput(
         override fun onAudioPlayerEvent(event: AudioPlayer.Event) {
             Log.i(TAG, "[$attemptId] ${label()}播放器：$event")
             when (event) {
-                is AudioPlayer.Event.Started, is AudioPlayer.Event.Resumed -> sound(true)
-                is AudioPlayer.Event.Starved -> sound(false)
-                is AudioPlayer.Event.Failed -> if (event.fatal) sound(false)
+                is AudioPlayer.Event.Started, is AudioPlayer.Event.Resumed -> {
+                    AudioSummary.started(summaryKey)
+                    sound(true)
+                }
+                is AudioPlayer.Event.Starved -> {
+                    AudioSummary.starved(summaryKey)
+                    sound(false)
+                }
+                is AudioPlayer.Event.Failed -> {
+                    if (event.fatal) sound(false)
+                    AudioSummary.failed(summaryKey)
+                }
                 else -> Unit
             }
         }
+
+        /** 进程内汇总用的键：连接号 + 这一路。 */
+        val summaryKey: String get() = "#$attemptId ${label()}"
 
         /**
          * 播放器线程和关闭它的线程都会调：在这一路的锁里翻状态并交给焦点控制（它只是投递，不阻塞），保证同一路的
@@ -129,6 +142,7 @@ internal class AudioOutput(
                     null -> null
                 }
                 if (phase != null) focusController()?.callStateChanged(phase)
+                callTrace(event.toString())
             }
             is AudioEvent.PhoneVoiceState -> focusController()?.assistantStateChanged(event.active)
             is AudioEvent.StreamRouted ->
@@ -186,6 +200,7 @@ internal class AudioOutput(
                 AudioCodec.AAC -> target.queueAac(packet.data, packet.offset, packet.length)
             }
             stream.packets++
+            AudioSummary.packet(stream.summaryKey, packet.length, System.currentTimeMillis())
             if (stream.packets % STATS_EVERY == 0L) {
                 val underruns = target.trackUnderruns?.let { "，音轨欠载 $it 次" } ?: ""
                 Log.i(
@@ -276,6 +291,34 @@ internal class AudioOutput(
             PhoneAudioFocus.Action.POLICY, PhoneAudioFocus.Action.OTHER -> Unit
         }
     }
+
+    /**
+     * 通话状态变了：把车机侧蓝牙守护进程（HFP 也在它里面）这几秒的行抄进来。2026-12-02 车主「用车机打电话双向无声」的导出里
+     * 一条音频日志都没有，分不清电话是走了车机自己的 HFP（SCO 音频）、还是手机经 HiCar 送了通话那一路、还是两边都没送。
+     * 抄两次（立刻、3 秒后），只留和通话 / 音频通道有关的行；root 命令放后台线程，不占协议线程。不是 E01 上什么都不做。
+     */
+    private fun callTrace(why: String) {
+        if (io.github.gcbond.openhc.platform.bluetooth.E01BtBridge.knownE01() != true) return
+        val since = CALL_TIME.format(java.util.Date(System.currentTimeMillis() - 2000L))
+        thread(name = "OpenHC-CallTrace", isDaemon = true) {
+            for (wait in longArrayOf(0L, CALL_TRACE_SECOND_MILLIS)) {
+                if (wait > 0) try { Thread.sleep(wait) } catch (_: InterruptedException) { return@thread }
+                val lines = try {
+                    io.github.gcbond.openhc.platform.bluetooth.E01BtDaemonLog.after(
+                        io.github.gcbond.openhc.platform.bluetooth.E01BtDaemonLog.tail(CALL_TRACE_LINES) ?: emptyList(), since,
+                    ).filter { CALL_KEYS.containsMatchIn(it) && !CALL_NOISE.containsMatchIn(it) }
+                } catch (e: RuntimeException) {
+                    listOf("抓守护进程日志出错：${e.javaClass.simpleName}")
+                }
+                Log.i(TAG, "[$attemptId] 通话时守护进程（$why，${if (wait > 0) "3 秒后" else "立刻"}）${lines.size} 行")
+                lines.take(CALL_TRACE_SHOW).forEach { Log.i(TAG, "[$attemptId]   守护进程：${io.github.gcbond.openhc.platform.bluetooth.E01BtDaemonLog.body(it)}") }
+            }
+        }
+    }
+
+    private val CALL_TIME = java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+    private val CALL_KEYS = Regex("hf|HF|sco|SCO|call|CALL|clip|CLIP|audio|Audio|voice|VOICE|hsp|HSP|aec|AEC|bsir|BVRA|route|Route")
+    private val CALL_NOISE = Regex("xdsn|imei|jar check|no sn|select error")
 
     private fun onVerdict(event: AudioEvent.CodecVerdict) {
         val phone = event.phone ?: return
@@ -370,6 +413,11 @@ internal class AudioOutput(
 
         /** 控制连接上的声音这么久之内收到过，就算还在放。 */
         private const val CONTROL_AUDIO_ACTIVE_MS = 1_500L
+
+        /** 通话状态变化后抄守护进程日志：3 秒后再抄一次（SCO 音频通道要那么久才建得起来），每次最多看、最多抄这么多行。 */
+        const val CALL_TRACE_SECOND_MILLIS = 3_000L
+        const val CALL_TRACE_LINES = 200
+        const val CALL_TRACE_SHOW = 16
 
         fun encodingOf(codec: AudioCodec): AudioPlayer.Encoding =
             if (codec == AudioCodec.PCM) AudioPlayer.Encoding.PCM_16 else AudioPlayer.Encoding.AAC
