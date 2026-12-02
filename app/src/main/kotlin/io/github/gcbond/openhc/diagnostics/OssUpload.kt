@@ -42,11 +42,11 @@ internal object OssUpload {
 
     fun load(context: Context): Config {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        var defaults = Config("", "", "", "test")
+        var defaults = Config("", "", "", "outbound")
         try {
             context.assets.open(ASSET).bufferedReader(Charsets.UTF_8).use { r ->
                 val j = JSONObject(r.readText())
-                defaults = Config(j.optString("api", ""), j.optString("ak", ""), j.optString("sk", ""), j.optString("biz", "test"))
+                defaults = Config(j.optString("api", ""), j.optString("ak", ""), j.optString("sk", ""), j.optString("biz", "outbound"))
             }
         } catch (_: Exception) {
             // 没有私有配置文件（公开构建）。
@@ -94,7 +94,10 @@ internal object OssUpload {
         val r = j.optJSONObject("result") ?: throw IOException("接口没返回 result")
         val t = Ticket(
             host = r.optString("host"), policy = r.optString("policy"), keyId = r.optString("OSSAccessKeyId"),
-            signature = r.optString("signature"), token = r.optString("x-oss-securityToken"), domain = r.optString("customDomain"),
+            // 2026-12-02 实测字段名和文档截图不一样：Signature 大写、令牌是 xOssSecurityToken（兼容截图里的写法）。
+            signature = r.optString("Signature").ifEmpty { r.optString("signature") },
+            token = r.optString("xOssSecurityToken").ifEmpty { r.optString("x-oss-securityToken") }.ifEmpty { r.optString("securityToken") },
+            domain = r.optString("customDomain"),
         )
         if (t.host.isBlank() || t.policy.isBlank()) throw IOException("接口返回里缺 host / policy：${text.take(160)}")
         return t
