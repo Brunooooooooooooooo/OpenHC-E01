@@ -28,7 +28,9 @@ import kotlin.concurrent.withLock
  * - 另起一个 `logcat` 子进程，补记系统在本进程里打的日志（蓝牙套接字、崩溃堆栈、权限拒绝等）：
  *   普通应用本来就只读得到自己的日志，安卓 7.0 起再按本进程号过滤一遍；OpenHC 自己的标签已经直接记了，跳过
  *   （[DiagnosticsReport.writtenDirectly]）。`logcat` 子进程意外退出时隔几秒重启，最多 [MAX_RESTARTS] 次。
- * - 文件满 [MAX_FILE_BYTES] 就换成 [PREVIOUS]（旧的删掉），最多两份。
+ * - 文件满 [MAX_FILE_BYTES] 就轮转（`log.txt` → `log.1.txt` → … → `log.5.txt`，最旧的删掉），最多 [MAX_FILES] 份。
+ *   2026-12-02 之前是 2 份 × 2MB（约 5 次有线会话就从头来），车主测一下午再导出，头几次会话已经没了。
+ * - 写文件失败（磁盘满、IO 错误）不静默：失败行数记着，恢复后写一行标记，诊断报告里也有（[writeFailures]）。
  * - 启动时把系统崩溃缓冲里本应用的记录（上次崩溃的堆栈）存进 [CRASH]。
  *
  * 线程：两个后台线程（写文件、读 `logcat`）；[flush] 和读文件的方法可在任意线程调。
@@ -40,8 +42,10 @@ internal object LogRecorder {
     const val DIR = "diagnostics"
     const val CURRENT = "log.txt"
     const val PREVIOUS = "log.1.txt"
+    /** 编号文件到 `log.<MAX_FILES-1>.txt`（加上 log.txt 一共 [MAX_FILES] 份）。 */
+    const val MAX_FILES = 6
     const val CRASH = "crash.txt"
-    const val MAX_FILE_BYTES = 2L * 1024 * 1024
+    const val MAX_FILE_BYTES = 4L * 1024 * 1024
     private const val MAX_CRASH_BYTES = 256 * 1024
     private const val MAX_RESTARTS = 20
     private const val RESTART_DELAY_MS = 5_000L
@@ -80,10 +84,22 @@ internal object LogRecorder {
         Thread({ logcatLoop() }, "OpenHC-LogRecorder").apply { isDaemon = true }.start()
     }
 
-    /** 现有的日志文件，旧的在前。 */
+    /** 现有的日志文件，旧的在前（`log.5.txt` … `log.1.txt`、`log.txt`，不存在的跳过；老的「两份」时代留下的 `log.1.txt` 照认）。 */
     fun logFiles(): List<File> {
         val d = dir ?: return emptyList()
-        return listOf(File(d, PREVIOUS), File(d, CURRENT)).filter { it.isFile }
+        return ((MAX_FILES - 1 downTo 1).map { File(d, "log.$it.txt") } + File(d, CURRENT)).filter { it.isFile }
+    }
+
+    /** 这个进程里写文件失败的行数（磁盘满 / IO 错误）；恢复后不清零，给报告用。 */
+    @Volatile
+    var writeFailures: Int = 0
+        private set
+
+    /** 日志目录所在分区的可用字节；拿不到为 null。 */
+    fun freeBytes(): Long? = try {
+        dir?.let { android.os.StatFs(it.path).availableBytes }
+    } catch (e: RuntimeException) {
+        null
     }
 
     /** 正在写的那个日志文件（「实时日志」从它的尾巴接着读）；还没开始记时为 null。 */
@@ -222,15 +238,27 @@ internal object LogRecorder {
     }
 
     /** 调用时持有 [fileLock]。不 flush：由调用方按批 flush（写文件线程每批一次，读 logcat 每行一次，导出前一次）。 */
+    /** 连续写失败的行数（0 = 没在失败）。调用时持有 [fileLock]。 */
+    private var failedInARow = 0L
+
     private fun writeLine(line: String) {
         val w = writer ?: return
         try {
             w.write(line)
             w.write("\n")
+            if (failedInARow > 0) {
+                // 刚才写不进去的行已经丢了：留一行痕迹，免得事后以为那段时间没发生过。
+                val lost = failedInARow
+                failedInARow = 0
+                w.write(markLine("写文件失败，丢了 $lost 行（磁盘满或 IO 错误）"))
+                w.write("\n")
+            }
             written += line.toByteArray(Charsets.UTF_8).size + 1L
             if (written >= MAX_FILE_BYTES) rotate()
         } catch (e: IOException) {
-            // 写满或者文件出问题：丢这一行，下一行再试。
+            // 写满或者文件出问题：丢这一行，下一行再试；记数，报告里看得到。
+            failedInARow++
+            writeFailures++
         }
     }
 
@@ -248,7 +276,7 @@ internal object LogRecorder {
         }
     }
 
-    /** 调用时持有 [fileLock]。 */
+    /** 调用时持有 [fileLock]。`log.4 → log.5 … log.1 → log.2`、`log.txt → log.1`，再开新的 `log.txt`。 */
     private fun rotate() {
         val d = dir ?: return
         try {
@@ -257,8 +285,14 @@ internal object LogRecorder {
             // 关不掉也接着换。
         }
         writer = null
-        File(d, PREVIOUS).delete()
-        File(d, CURRENT).renameTo(File(d, PREVIOUS))
+        for (i in MAX_FILES - 1 downTo 1) {
+            val from = if (i == 1) File(d, CURRENT) else File(d, "log.${i - 1}.txt")
+            val to = File(d, "log.$i.txt")
+            if (from.isFile) {
+                to.delete()
+                from.renameTo(to)
+            }
+        }
         written = 0L
         writer = try {
             BufferedWriter(OutputStreamWriter(FileOutputStream(File(d, CURRENT), false), Charsets.UTF_8))

@@ -41,10 +41,10 @@ internal object AudioSummary {
 
     private fun row(key: String): Row? = rows[key] ?: if (rows.size >= MAX_STREAMS) null else Row().also { rows[key] = it }
 
-    /** 诊断报告用：没有过声音时为空。 */
-    fun report(): List<String> = synchronized(rows) {
+    /** [prefix] 只取键以它开头的行（例如 `#3 `）；null 取全部。没有过声音时为空。 */
+    fun report(prefix: String? = null): List<String> = synchronized(rows) {
         if (rows.isEmpty()) return@synchronized emptyList()
-        rows.map { (key, r) ->
+        rows.filter { prefix == null || it.key.startsWith(prefix) }.map { (key, r) ->
             "声音 $key：${r.packets} 包 ${(r.bytes / 1024)} KB，${if (r.firstAt == 0L) "没收到包" else "${clock(r.firstAt)}～${clock(r.lastAt)}"}；" +
                 "起播 ${r.started} 次，放空 ${r.starved} 次${if (r.failed > 0) "，出错 $r.failed 次" else ""}"
         }

@@ -18,6 +18,7 @@ import io.github.gcbond.openhc.settings.WirelessPreferences
 import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.wireless.WirelessPermissions
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -122,9 +123,63 @@ internal object DiagnosticsExport {
             copy(it, writer)
         }
         val logs = LogRecorder.logFiles()
+        writer.write(DiagnosticsReport.section("日志覆盖范围（先看这里：这份文件里的日志从几点到几点）"))
+        writer.write(coverage(logs))
         writer.write(DiagnosticsReport.section(if (logs.isEmpty()) "运行日志（没有记录：可能这台车机不让本应用读日志）" else "运行日志（旧的在前）"))
         for (file in logs) copy(file, writer)
         writer.flush()
+    }
+
+    /** 日志行开头的时间 `MM-DD HH:mm:ss.SSS`。 */
+    private val LINE_TIME = Regex("^\\s*(\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d{3})")
+
+    /**
+     * 每份日志文件的首尾时间和大小，加上可用空间、这个进程里写失败的行数。
+     * 2026-12-02 车主说「测完导出，日志不见了」：其实是那几项不是当天测的，可是从导出文件里看不出来它到底覆盖哪几天。
+     */
+    private fun coverage(logs: List<File>): String {
+        val sb = StringBuilder()
+        if (logs.isEmpty()) return "（没有日志文件）\n"
+        var total = 0L
+        for (file in logs) {
+            val size = file.length()
+            total += size
+            val first = firstTime(file) ?: "？"
+            val last = lastTime(file) ?: "？"
+            sb.appendLine("${file.name}：${size / 1024} KB，$first ～ $last")
+        }
+        sb.appendLine("合计 ${total / 1024} KB，${LogRecorder.MAX_FILES} 份 × ${LogRecorder.MAX_FILE_BYTES / 1024 / 1024} MB 轮转（最旧的先删）")
+        LogRecorder.freeBytes()?.let { sb.appendLine("日志目录所在分区可用：${it / 1024 / 1024} MB") }
+        sb.appendLine("这个进程里写日志失败的行数：${LogRecorder.writeFailures}")
+        return sb.toString()
+    }
+
+    private fun firstTime(file: File): String? = try {
+        file.bufferedReader(Charsets.UTF_8).use { reader ->
+            generateSequence { reader.readLine() }.take(50).mapNotNull { LINE_TIME.find(it)?.groupValues?.get(1) }.firstOrNull()
+        }
+    } catch (_: IOException) {
+        null
+    } catch (_: RuntimeException) {
+        null
+    }
+
+    private fun lastTime(file: File): String? = try {
+        val size = file.length()
+        FileInputStream(file).use { input ->
+            val skip = maxOf(0L, size - 16 * 1024)
+            var left = skip
+            while (left > 0) {
+                val n = input.skip(left)
+                if (n <= 0) break
+                left -= n
+            }
+            String(input.readBytes(), Charsets.UTF_8).lineSequence().mapNotNull { LINE_TIME.find(it)?.groupValues?.get(1) }.lastOrNull()
+        }
+    } catch (_: IOException) {
+        null
+    } catch (_: RuntimeException) {
+        null
     }
 
     /** 逐行抄进导出文件，抄的时候遮掉完整地址（[DiagnosticsReport.redact]）。 */

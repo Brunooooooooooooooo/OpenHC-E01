@@ -221,6 +221,8 @@ internal class AudioOutput(
             streams.values.toList().also { streams.clear() }
         }
         for (stream in all) stream.finish()
+        // 每一路收了多少、放出来没有，写进日志文件：进程之后挂了、没来得及导出，这几行也还在。
+        for (line in AudioSummary.report("#$attemptId ")) Log.i(TAG, "[$attemptId] 会话声音汇总 $line")
         // 各路的「停止出声」已经投给焦点控制；它在这些之后放掉全部焦点、停线程。
         synchronized(lock) { focus.also { focus = null } }?.close()
         synchronized(lock) { capture }?.close()
