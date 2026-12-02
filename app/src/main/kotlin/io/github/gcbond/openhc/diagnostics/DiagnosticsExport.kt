@@ -95,6 +95,12 @@ internal object DiagnosticsExport {
         return out.toByteArray()
     }
 
+    /** 和导出到 U 盘一模一样的报告，直接流式写进一个文件（几十 MB 也不占内存），给 OSS 直传用。阻塞。 */
+    fun reportToFile(app: Context, file: File) {
+        LogRecorder.flush()
+        FileOutputStream(file).use { writeReport(app.applicationContext ?: app, it, Date()) }
+    }
+
     /** 报告文件名（和 U 盘上的一样）。 */
     fun reportName(): String = DiagnosticsReport.fileName(SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
 

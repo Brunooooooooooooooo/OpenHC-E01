@@ -1342,12 +1342,20 @@ private lateinit var projectionPausedCard: LinearLayout
         val serverUrl = field("https://你的服务器:8787/upload（或 http://）", savedServer.url)
         val serverToken = field("口令（服务器没设就留空）", savedServer.token, secret = true)
         val address = field("电脑 IP:端口（找得到就不用填），如 192.168.43.100:8787", uploadTarget?.key ?: "")
+        // OSS 直传（OssUpload）：接口地址 / AK / SK / biz 默认来自私有配置，这里能改。
+        val savedOss = io.github.gcbond.openhc.diagnostics.OssUpload.load(this)
+        val ossApi = field("OSS 接口地址（OpenAPI，到 call/xxxx）", savedOss.api)
+        val ossAk = field("AK（appkey）", savedOss.ak)
+        val ossSk = field("SK（appsecret，只存车机）", savedOss.sk, secret = true)
+        val ossBiz = field("biz（业务类型，维护人员给的那个值）", savedOss.biz)
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), 0, dp(8), dp(8))
             addView(label("服务器（车主自己的，公网也行；协议见 ServerUpload.kt，recv.py --token --cert 就能当它）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(serverUrl, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(serverToken, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(label("OSS 直传（接口取凭证 → 阿里云 OSS；不用自己搭服务器）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            for (f in listOf(ossApi, ossAk, ossSk, ossBiz)) addView(f, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(label("电脑（同一个网：电脑连车机热点，或都在车机 TBox 网 / 手机热点）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(address, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220)))
@@ -1360,12 +1368,22 @@ private lateinit var projectionPausedCard: LinearLayout
             if (save) io.github.gcbond.openhc.diagnostics.ServerUpload.save(this@MainActivity, e)
             return e
         }
+        fun ossFromInput(save: Boolean): io.github.gcbond.openhc.diagnostics.OssUpload.Config? {
+            val c = io.github.gcbond.openhc.diagnostics.OssUpload.Config(
+                ossApi.text.toString().trim(), ossAk.text.toString().trim(), ossSk.text.toString().trim(), ossBiz.text.toString().trim(),
+            )
+            if (!c.valid || c.ak.isEmpty() || c.sk.isEmpty()) return null
+            if (save) io.github.gcbond.openhc.diagnostics.OssUpload.save(this@MainActivity, c)
+            return c
+        }
         fun status() {
             val target = uploadTarget
             val session = io.github.gcbond.openhc.diagnostics.RemoteUpload.live
             val server = io.github.gcbond.openhc.diagnostics.ServerUpload.load(this)
+            val oss = io.github.gcbond.openhc.diagnostics.OssUpload.load(this)
             text.text = buildString {
                 appendLine("服务器：${if (server.valid) server.url + (if (server.pin.isNotEmpty()) "（已信任证书）" else "") else "没设（上面填地址，点「保存服务器」）"}")
+                appendLine("OSS：${if (oss.valid && oss.ak.isNotEmpty()) oss.display else "没配（上面填接口地址和 AK / SK）"}")
                 appendLine("电脑：${target?.display ?: "还没找到（点「找电脑」，或在下面填电脑 IP 后点「用这个地址」）"}")
                 appendLine("实时日志：${if (session?.running == true) "开着 → ${session.label}（已发 ${session.sent} 行${session.lastError?.let { "，最近一次出错：$it" } ?: ""}）" else "没开"}")
                 appendLine("车机的地址：$lastAddresses")
@@ -1398,12 +1416,17 @@ private lateinit var projectionPausedCard: LinearLayout
                     // 配了哪个就发哪个：服务器（上面两个框）和电脑（找出来的 / 填的）都发。
                     val server = serverFromInput(save = true)
                     val target = uploadTarget ?: parseUploadTarget(address.text?.toString().orEmpty())
-                    if (server == null && target == null) {
-                        bg({ "先填服务器地址，或找电脑 / 填电脑 IP" })
+                    val oss = ossFromInput(save = true)
+                    if (server == null && target == null && oss == null) {
+                        bg({ "先填服务器地址，或找电脑 / 填电脑 IP，或填 OSS 的接口和 AK / SK" })
                         return@setOnClickListener
                     }
                     bg({
                         val out = StringBuilder()
+                        oss?.let { o ->
+                            val r = runCatching { io.github.gcbond.openhc.diagnostics.OssUpload.uploadReport(this@MainActivity, o) }
+                            out.appendLine(if (r.isSuccess) "OSS：" + r.getOrThrow() else "OSS 没传上去：${r.exceptionOrNull()?.message}")
+                        }
                         server?.let { s ->
                             val r = runCatching { io.github.gcbond.openhc.diagnostics.ServerUpload.uploadReport(this@MainActivity, s) }
                             out.appendLine(if (r.isSuccess) "服务器：" + r.getOrThrow() else "服务器没发出去：${r.exceptionOrNull()?.message}")
@@ -1442,6 +1465,22 @@ private lateinit var projectionPausedCard: LinearLayout
                     "保存服务器" to {
                         val e = serverFromInput(save = true)
                         if (e == null) "地址要以 http:// 或 https:// 开头" else "已保存 ${e.url}；它说：${io.github.gcbond.openhc.diagnostics.ServerUpload.ping(e)}"
+                    },
+                    "测试 OSS 接口" to {
+                        val o = ossFromInput(save = true)
+                        when {
+                            o == null -> "接口地址要以 http:// 或 https:// 开头，AK / SK 要填"
+                            else -> runCatching { io.github.gcbond.openhc.diagnostics.OssUpload.ticket(o) }
+                                .fold({ "接口通了：OSS host ${it.host}${if (it.domain.isNotBlank()) "，自定义域名 ${it.domain}" else ""}；点「传到 OSS」上传" }, { "接口没通：${it.message}" })
+                        }
+                    },
+                    "传到 OSS" to {
+                        val o = ossFromInput(save = true)
+                        when {
+                            o == null -> "接口地址要以 http:// 或 https:// 开头，AK / SK 要填"
+                            else -> runCatching { io.github.gcbond.openhc.diagnostics.OssUpload.uploadReport(this@MainActivity, o) }
+                                .fold({ "已传到：${it}" }, { "OSS 没传上去：${it.message}" })
+                        }
                     },
                     "信任服务器证书" to {
                         // 只连这一次、不验证、只读证书：把指纹记下来，以后只放行这一台（安卓 5.1 不认 Let's Encrypt 的根）。

@@ -558,7 +558,11 @@ class ConnectionController(context: Context) {
             is SessionEvent.MediaInfoChanged -> io.github.gcbond.openhc.instrument.ClusterMediaFeed.onMediaInfo(event.info, "有线 #${current.id}")
             is SessionEvent.Ended -> {
                 if (current.tearingDown) maybeFinish(current) else teardown(current)
-                if (current.mediaRequested) io.github.gcbond.openhc.instrument.ClusterMediaFeed.onProjectionEnded("有线 #${current.id}")
+                if (current.mediaRequested) {
+                    io.github.gcbond.openhc.instrument.ClusterMediaFeed.onProjectionEnded("有线 #${current.id}")
+                    // 投屏结束：OSS 配好、手动传成功过的话，自动把报告传一份（手机还插着也行，不用 U 盘）。
+                    io.github.gcbond.openhc.diagnostics.OssUpload.autoUpload(app)
+                }
             }
             else -> Unit
         }
