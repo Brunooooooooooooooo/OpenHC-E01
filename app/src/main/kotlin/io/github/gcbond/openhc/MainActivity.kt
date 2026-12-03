@@ -618,6 +618,8 @@ private lateinit var projectionPausedCard: LinearLayout
             text = "诊断信息"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 24f else 20f)
             setTextColor(Color.WHITE)
+            // 隐藏入口：连点 4 下（1.5 秒内）弹出「传到 OSS」。车主不想让别的测试人员看到这个页面和 OSS 地址（2026-12-03）。
+            setOnClickListener { onDiagTitleTap() }
         }
         diagTextView = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (wide) 15f else 12f)
@@ -661,13 +663,7 @@ private lateinit var projectionPausedCard: LinearLayout
             setOnClickListener { showRemoteDebug() }
         }
         io.github.gcbond.openhc.diagnostics.RemoteDebug.attach(this)
-        // 诊断报告和实时日志直接发出去：电脑上跑的 tools/diagrecv/recv.py（RemoteUpload），或车主自己的服务器（ServerUpload）。
-        // 2026-12-01 车主在模拟器上找不到按钮：以前只在 E01 上显示，现在任何机器都显示。
-        val diagUploadBtn = Button(this).apply {
-            text = "导出到电脑/服务器"
-            if (wide) textSize = 18f
-            setOnClickListener { showRemoteUpload() }
-        }
+        // 「导出到电脑 / 服务器」按钮 2026-12-03 去掉了：诊断报告只走 OSS，入口藏在标题连点 4 下（onDiagTitleTap）。
         // E01：把补丁版车机蓝牙组件永久装进 /system（GeekPlay 的路，见 E01BtPermanent）。只在 E01 上显示。
         val diagBtFwBtn = Button(this).apply {
             text = "车机蓝牙组件"
@@ -681,7 +677,7 @@ private lateinit var projectionPausedCard: LinearLayout
             setOnClickListener { showScreen(Screen.HOME) }
         }
         diagBar.addView(diagTitleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagNetBtn, diagBtFwBtn, diagUploadBtn, diagBackBtn)) {
+        for (b in listOf(diagGenBtn, diagExportBtn, diagUsbBtn, diagNetBtn, diagBtFwBtn, diagBackBtn)) {
             b.setPadding(dp(16), 0, dp(16), 0)
             diagBar.addView(
                 b,
@@ -1304,23 +1300,39 @@ private lateinit var projectionPausedCard: LinearLayout
 
     private var uploadDialog: android.app.AlertDialog? = null
 
-    /** 现在用的电脑（手填或上次找到的）；上传、实时日志都发到这里。 */
-    private var uploadTarget: io.github.gcbond.openhc.diagnostics.RemoteUpload.Target? = null
+    /**
+     * 「传到 OSS」的隐藏入口：诊断页标题「诊断信息」连点 [TITLE_TAPS_TO_OPEN] 下（每下间隔 1.5 秒内）才开窗口，没有任何提示。
+     * 2026-12-03 车主要求：别的测试人员不该看到这个页面和 OSS 地址。「导出到电脑 / 服务器」功能（RemoteUpload / ServerUpload）同日删除。
+     */
+    private val TITLE_TAPS_TO_OPEN = 4
+
+    private var titleTaps = 0
+    private var titleTapAt = 0L
+
+    private fun onDiagTitleTap() {
+        val now = android.os.SystemClock.uptimeMillis()
+        titleTaps = if (now - titleTapAt > 1_500L) 1 else titleTaps + 1
+        titleTapAt = now
+        if (titleTaps >= TITLE_TAPS_TO_OPEN) {
+            titleTaps = 0
+            showOssUpload()
+        }
+    }
 
     /**
-     * 「传到电脑」（E01）：电脑上跑 `python tools/diagrecv/recv.py`，车机和电脑同一个网。这里找电脑（UDP 广播）或手填 IP，
-     * 然后把诊断报告整个发过去、或者开着实时日志边跑边看。见 [io.github.gcbond.openhc.diagnostics.RemoteUpload]。
+     * 「传到 OSS」：接口地址 / AK / SK / biz 默认来自私有配置（`assets/e01-goc/upload.json`），这里能改、能存；
+     * 「测试接口」只拿凭证，「现在传一份」把诊断报告传上去；「投屏结束自动传」开关（[OssUpload.autoUpload]）。
      */
-    private fun showRemoteUpload() {
+    private fun showOssUpload() {
         if (uploadDialog?.isShowing == true) return
-        if (uploadTarget == null) uploadTarget = io.github.gcbond.openhc.diagnostics.RemoteUpload.saved(this)
+        val saved = io.github.gcbond.openhc.diagnostics.OssUpload.load(this)
         val text = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.WHITE)
             typeface = android.graphics.Typeface.MONOSPACE
             setTextIsSelectable(true)
-            text = "正在查…"
             setPadding(dp(16), dp(8), dp(16), dp(8))
+            text = "正在查…"
         }
         val scroll = ScrollView(this).apply { addView(text) }
         fun field(hintText: String, initial: String, secret: Boolean = false) = android.widget.EditText(this).apply {
@@ -1338,218 +1350,64 @@ private lateinit var projectionPausedCard: LinearLayout
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(4), dp(10), dp(4), dp(2))
         }
-        val savedServer = io.github.gcbond.openhc.diagnostics.ServerUpload.load(this)
-        val serverUrl = field("https://你的服务器:8787/upload（或 http://）", savedServer.url)
-        val serverToken = field("口令（服务器没设就留空）", savedServer.token, secret = true)
-        val address = field("电脑 IP:端口（找得到就不用填），如 192.168.43.100:8787", uploadTarget?.key ?: "")
-        // OSS 直传（OssUpload）：接口地址 / AK / SK / biz 默认来自私有配置，这里能改。
-        val savedOss = io.github.gcbond.openhc.diagnostics.OssUpload.load(this)
-        val ossApi = field("OSS 接口地址（OpenAPI，到 call/xxxx）", savedOss.api)
-        val ossAk = field("AK（appkey）", savedOss.ak)
-        val ossSk = field("SK（appsecret，只存车机）", savedOss.sk, secret = true)
-        val ossBiz = field("biz（业务类型，维护人员给的那个值）", savedOss.biz)
+        val ossApi = field("OSS 接口地址（OpenAPI，到 call/xxxx）", saved.api)
+        val ossAk = field("AK（appkey）", saved.ak)
+        val ossSk = field("SK（appsecret，只存车机）", saved.sk, secret = true)
+        val ossBiz = field("biz（业务类型）", saved.biz)
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), 0, dp(8), dp(8))
-            addView(label("服务器（车主自己的，公网也行；协议见 ServerUpload.kt，recv.py --token --cert 就能当它）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(serverUrl, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(serverToken, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(label("OSS 直传（接口取凭证 → 阿里云 OSS；不用自己搭服务器）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(label("OSS 直传（接口取凭证 → 阿里云 OSS）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             for (f in listOf(ossApi, ossAk, ossSk, ossBiz)) addView(f, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(label("电脑（同一个网：电脑连车机热点，或都在车机 TBox 网 / 手机热点）"), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(address, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220)))
+            addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(140)))
         }
-        fun serverFromInput(save: Boolean): io.github.gcbond.openhc.diagnostics.ServerUpload.Endpoint? {
-            val e = io.github.gcbond.openhc.diagnostics.ServerUpload.load(this@MainActivity).let { saved ->
-                io.github.gcbond.openhc.diagnostics.ServerUpload.Endpoint(serverUrl.text.toString().trim(), serverToken.text.toString().trim(), saved.pin)
-            }
-            if (!e.valid) return null
-            if (save) io.github.gcbond.openhc.diagnostics.ServerUpload.save(this@MainActivity, e)
-            return e
-        }
-        fun ossFromInput(save: Boolean): io.github.gcbond.openhc.diagnostics.OssUpload.Config? {
+        fun configFromInput(save: Boolean): io.github.gcbond.openhc.diagnostics.OssUpload.Config? {
             val c = io.github.gcbond.openhc.diagnostics.OssUpload.Config(
                 ossApi.text.toString().trim(), ossAk.text.toString().trim(), ossSk.text.toString().trim(), ossBiz.text.toString().trim(),
             )
             if (!c.valid || c.ak.isEmpty() || c.sk.isEmpty()) return null
-            if (save) io.github.gcbond.openhc.diagnostics.OssUpload.save(this@MainActivity, c)
+            if (save) io.github.gcbond.openhc.diagnostics.OssUpload.save(this, c)
             return c
         }
-        fun status() {
-            val target = uploadTarget
-            val session = io.github.gcbond.openhc.diagnostics.RemoteUpload.live
-            val server = io.github.gcbond.openhc.diagnostics.ServerUpload.load(this)
-            val oss = io.github.gcbond.openhc.diagnostics.OssUpload.load(this)
-            text.text = buildString {
-                appendLine("服务器：${if (server.valid) server.url + (if (server.pin.isNotEmpty()) "（已信任证书）" else "") else "没设（上面填地址，点「保存服务器」）"}")
-                appendLine("OSS：${if (oss.valid && oss.ak.isNotEmpty()) oss.display else "没配（上面填接口地址和 AK / SK）"}")
-                appendLine("电脑：${target?.display ?: "还没找到（点「找电脑」，或在下面填电脑 IP 后点「用这个地址」）"}")
-                appendLine("实时日志：${if (session?.running == true) "开着 → ${session.label}（已发 ${session.sent} 行${session.lastError?.let { "，最近一次出错：$it" } ?: ""}）" else "没开"}")
-                appendLine("车机的地址：$lastAddresses")
-            }
-        }
-        fun bg(work: () -> String, into: Boolean = true) {
+        fun bg(work: () -> String) {
             lifecycleScope.launch {
                 val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { runCatching { work() }.getOrElse { "出错：${it.javaClass.simpleName}：${it.message}" } }
                 if (uploadDialog?.isShowing != true) return@launch
-                if (into) {
-                    status()
-                    if (out.isNotEmpty()) text.append("\n\n$out")
-                } else {
-                    text.append("\n\n$out")
+                text.append("\n\n" + out.take(1200))
+                text.post {
+                    scroll.fullScroll(View.FOCUS_DOWN)
+                    (scroll.parent as? android.widget.ScrollView)?.fullScroll(View.FOCUS_DOWN)
                 }
-                // 结果追加在这个框的最底下；框只露几行，不滚到底就像「没反应」（2026-12-03 模拟器实测）。
-                // 里面滚到底，再把整个表单滚到这个框，最后弹一下结果（刚打开弹窗那次不算，别把表单一上来就滚到底）。
-                if (!into) {
-                    text.post {
-                        (text.parent as? android.widget.ScrollView)?.fullScroll(android.view.View.FOCUS_DOWN)
-                        (text.parent?.parent as? android.widget.ScrollView)?.fullScroll(android.view.View.FOCUS_DOWN)
-                    }
-                    if (out.length in 1..600) android.widget.Toast.makeText(this@MainActivity, out.take(300), android.widget.Toast.LENGTH_LONG).show()
-                }
+                if (out.length in 1..600) Toast.makeText(this@MainActivity, out.take(300), Toast.LENGTH_LONG).show()
             }
         }
+        fun status() {
+            val o = io.github.gcbond.openhc.diagnostics.OssUpload.load(this)
+            text.text = "OSS：${if (o.valid && o.ak.isNotEmpty()) o.display else "没配（上面填接口地址和 AK / SK）"}\n" +
+                "投屏结束自动传：${if (o.auto) "开" else "关"}（手动传成功过一次就自动打开）"
+        }
         uploadDialog = android.app.AlertDialog.Builder(this)
-            .setTitle("导出：电脑 / 服务器")
-            // 整个表单套进滚动区：模拟器 / 车机的屏幕矮，内容比窗口高时底下会被裁掉（2026-12-03 实测状态框下半截被按钮行挡住）。
-            .setView(android.widget.ScrollView(this@MainActivity).apply { addView(column) })
-            .apply {
-                setPositiveButton("上传诊断报告", null)
-                setNeutralButton("找电脑", null)
-            }
+            .setTitle("OSS")
+            .setView(android.widget.ScrollView(this).apply { addView(column) })
+            .setPositiveButton("现在传一份", null)
             .setNegativeButton(getString(R.string.action_back), null)
             .create()
         uploadDialog?.apply {
-            setOnShowListener { d ->
-                (d as android.app.AlertDialog).getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-                    // 配了哪个就发哪个：服务器（上面两个框）和电脑（找出来的 / 填的）都发。
-                    val server = serverFromInput(save = true)
-                    val target = uploadTarget ?: parseUploadTarget(address.text?.toString().orEmpty())
-                    val oss = ossFromInput(save = true)
-                    if (server == null && target == null && oss == null) {
-                        bg({ "先填服务器地址，或找电脑 / 填电脑 IP，或填 OSS 的接口和 AK / SK" })
-                        return@setOnClickListener
-                    }
-                    bg({
-                        val out = StringBuilder()
-                        oss?.let { o ->
-                            val r = runCatching { io.github.gcbond.openhc.diagnostics.OssUpload.uploadReport(this@MainActivity, o) }
-                            out.appendLine(if (r.isSuccess) "OSS：" + r.getOrThrow() else "OSS 没传上去：${r.exceptionOrNull()?.message}")
-                        }
-                        server?.let { s ->
-                            val r = runCatching { io.github.gcbond.openhc.diagnostics.ServerUpload.uploadReport(this@MainActivity, s) }
-                            out.appendLine(if (r.isSuccess) "服务器：" + r.getOrThrow() else "服务器没发出去：${r.exceptionOrNull()?.message}")
-                        }
-                        target?.let { t ->
-                            val r = runCatching { io.github.gcbond.openhc.diagnostics.RemoteUpload.uploadReport(this@MainActivity, t) }
-                            out.appendLine(if (r.isSuccess) "电脑 ${t.display}：" + r.getOrThrow() else "电脑没发出去：${r.exceptionOrNull()?.message}")
-                        }
-                        out.toString().trim()
+            setOnShowListener {
+                getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                    val o = configFromInput(save = true)
+                    if (o == null) bg({ "接口地址要以 http:// 或 https:// 开头，AK / SK 要填" })
+                    else bg({
+                        runCatching { io.github.gcbond.openhc.diagnostics.OssUpload.uploadReport(this@MainActivity, o) }
+                            .fold({ "已传到：${it}" }, { "OSS 没传上去：${it.message}" })
                     })
                 }
-                (d as android.app.AlertDialog).getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
-                    bg({
-                        val found = io.github.gcbond.openhc.diagnostics.RemoteUpload.discover()
-                        if (found.isEmpty()) "没找到电脑。确认电脑上 recv.py 在跑、车机和电脑在同一个网、电脑防火墙放行了 UDP 8788 / TCP 8787；或直接在上面填电脑 IP。"
-                        else {
-                            uploadTarget = found.first()
-                            io.github.gcbond.openhc.diagnostics.RemoteUpload.save(this@MainActivity, found.first())
-                            "找到 ${found.size} 台：${found.joinToString("；") { it.display }}\n用了 ${found.first().display}；它说：${io.github.gcbond.openhc.diagnostics.RemoteUpload.ping(found.first())}"
-                        }
-                    })
-                }
-                val bar = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.END
-                }
-                for ((label, work) in listOf<Pair<String, () -> String>>(
-                    "用这个地址" to {
-                        val t = parseUploadTarget(address.text?.toString().orEmpty())
-                        if (t == null) "地址不对（要像 192.168.43.100:8787 或只填 IP）" else {
-                            uploadTarget = t
-                            io.github.gcbond.openhc.diagnostics.RemoteUpload.save(this@MainActivity, t)
-                            "用 ${t.display}；它说：${io.github.gcbond.openhc.diagnostics.RemoteUpload.ping(t)}"
-                        }
-                    },
-                    "保存服务器" to {
-                        val e = serverFromInput(save = true)
-                        if (e == null) "地址要以 http:// 或 https:// 开头" else "已保存 ${e.url}；它说：${io.github.gcbond.openhc.diagnostics.ServerUpload.ping(e)}"
-                    },
-                    "测试 OSS 接口" to {
-                        val o = ossFromInput(save = true)
-                        when {
-                            o == null -> "接口地址要以 http:// 或 https:// 开头，AK / SK 要填"
-                            else -> runCatching { io.github.gcbond.openhc.diagnostics.OssUpload.ticket(o) }
-                                .fold({ "接口通了：OSS host ${it.host}${if (it.domain.isNotBlank()) "，自定义域名 ${it.domain}" else ""}；点「传到 OSS」上传" }, { "接口没通：${it.message}" })
-                        }
-                    },
-                    "传到 OSS" to {
-                        val o = ossFromInput(save = true)
-                        when {
-                            o == null -> "接口地址要以 http:// 或 https:// 开头，AK / SK 要填"
-                            else -> runCatching { io.github.gcbond.openhc.diagnostics.OssUpload.uploadReport(this@MainActivity, o) }
-                                .fold({ "已传到：${it}" }, { "OSS 没传上去：${it.message}" })
-                        }
-                    },
-                    "信任服务器证书" to {
-                        // 只连这一次、不验证、只读证书：把指纹记下来，以后只放行这一台（安卓 5.1 不认 Let's Encrypt 的根）。
-                        val e = serverFromInput(save = false)
-                        when {
-                            e == null -> "先填服务器地址"
-                            !e.secure -> "http 不需要证书"
-                            else -> {
-                                val seen = io.github.gcbond.openhc.diagnostics.ServerUpload.fetchCertificateFingerprint(e)
-                                val pinned = e.copy(pin = io.github.gcbond.openhc.diagnostics.ServerUpload.pinOf(seen))
-                                io.github.gcbond.openhc.diagnostics.ServerUpload.save(this@MainActivity, pinned)
-                                "已记下服务器证书：$seen\n之后它就按这个指纹放行；换证书要再点一次。它说：${io.github.gcbond.openhc.diagnostics.ServerUpload.ping(pinned)}"
-                            }
-                        }
-                    },
-                    "实时日志 开/关" to {
-                        val session = io.github.gcbond.openhc.diagnostics.RemoteUpload.live
-                        if (session?.running == true) {
-                            io.github.gcbond.openhc.diagnostics.RemoteUpload.stopLive()
-                            "实时日志已停（共 ${session.sent} 行）"
-                        } else {
-                            val t = uploadTarget ?: parseUploadTarget(address.text?.toString().orEmpty())
-                            val s = serverFromInput(save = true)
-                            if (t == null && s == null) "先填服务器地址，或找电脑 / 填电脑 IP" else {
-                                // 先把完整报告发一份当上下文，再开始实时；报告发不出去也照常实时。
-                                val report = buildString {
-                                    t?.let { tt ->
-                                        val r = runCatching { io.github.gcbond.openhc.diagnostics.RemoteUpload.uploadReport(this@MainActivity, tt) }
-                                        appendLine(if (r.isSuccess) "电脑：" + r.getOrThrow() else "电脑报告没发出去：${r.exceptionOrNull()?.message}")
-                                    }
-                                    s?.let { ss ->
-                                        val r = runCatching { io.github.gcbond.openhc.diagnostics.ServerUpload.uploadReport(this@MainActivity, ss) }
-                                        appendLine(if (r.isSuccess) "服务器：" + r.getOrThrow() else "服务器报告没发出去：${r.exceptionOrNull()?.message}")
-                                    }
-                                }.trim()
-                                io.github.gcbond.openhc.diagnostics.RemoteUpload.startLive(t, s) { _ -> }
-                                "报告：$report\n实时日志开始（每秒发新行）。再按一次停。"
-                            }
-                        }
-                    },
-                )) {
-                    bar.addView(Button(this@MainActivity).apply {
-                        this.text = label
-                        textSize = 13f
-                        setPadding(dp(12), 0, dp(12), 0)
-                        setOnClickListener { bg(work, into = false) }
-                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
-                }
-                column.addView(bar, 1)
-                Touch.decorate(uploadDialog!!.window!!.decorView)
             }
-            setOnDismissListener { uploadDialog = null }
             show()
+            Touch.decorate(window!!.decorView)
+            setOnDismissListener { uploadDialog = null }
         }
         status()
-        bg({
-            lastAddresses = io.github.gcbond.openhc.diagnostics.RemoteDebug.addressesBrief()
-            "热点：${io.github.gcbond.openhc.diagnostics.RemoteDebug.hotspot()}"
-        })
     }
 
     private var btFwDialog: android.app.AlertDialog? = null
@@ -1654,13 +1512,6 @@ private lateinit var projectionPausedCard: LinearLayout
             appendLine("${r.action}：${if (r.ok) "成功" else "失败"}（rc=${r.rc}）  阶段：${r.stage} ${r.detail}")
             appendLine("脚本输出：${r.output.take(600)}")
         }
-
-    /** 车机网卡的 IPv4 地址（「传到电脑」窗口显示用；后台线程更新，界面线程只读）。 */
-    @Volatile
-    private var lastAddresses: String = "查不到"
-
-    private fun parseUploadTarget(value: String): io.github.gcbond.openhc.diagnostics.RemoteUpload.Target? =
-        io.github.gcbond.openhc.diagnostics.RemoteUpload.parse(value)
 
     private fun buildDiagnosticReport(includeUsb: Boolean = false): String {
         val sb = StringBuilder()

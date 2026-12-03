@@ -552,6 +552,8 @@ class ConnectionController(context: Context) {
                     current.mediaRequested = true
                     current.runner.submit { current.session.requestAudioMetadata() }
                     Log.i(TAG, "[${current.id}] 投屏开始，向手机请求音频元数据授权（514 RequestAAData=7）；手机可能弹授权确认")
+                    // 投屏中定时把诊断报告传到 OSS（准实时，不用 U 盘）。
+                    io.github.gcbond.openhc.diagnostics.OssUpload.onProjectionStarted(app)
                 }
             }
             // 曲目信息 → 仪表音乐卡片（设置里关着就只记日志）。
@@ -560,8 +562,8 @@ class ConnectionController(context: Context) {
                 if (current.tearingDown) maybeFinish(current) else teardown(current)
                 if (current.mediaRequested) {
                     io.github.gcbond.openhc.instrument.ClusterMediaFeed.onProjectionEnded("有线 #${current.id}")
-                    // 投屏结束：OSS 配好、手动传成功过的话，自动把报告传一份（手机还插着也行，不用 U 盘）。
-                    io.github.gcbond.openhc.diagnostics.OssUpload.autoUpload(app)
+                    // 投屏结束：停定时，立刻把报告传一份到 OSS（手机还插着也行，不用 U 盘）。
+                    io.github.gcbond.openhc.diagnostics.OssUpload.onProjectionEnded(app)
                 }
             }
             else -> Unit

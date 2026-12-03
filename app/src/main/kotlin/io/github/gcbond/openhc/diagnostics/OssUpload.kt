@@ -35,7 +35,7 @@ internal object OssUpload {
     private const val PREFS = "server_oss"
     private const val ASSET = "e01-goc/upload.json"
 
-    data class Config(val api: String, val ak: String, val sk: String, val biz: String) {
+    data class Config(val api: String, val ak: String, val sk: String, val biz: String, val auto: Boolean = true) {
         val valid: Boolean get() = api.startsWith("http://") || api.startsWith("https://")
         val display: String get() = "$api  biz=$biz  AK ${ak.take(6)}…"
     }
@@ -52,7 +52,7 @@ internal object OssUpload {
             // 没有私有配置文件（公开构建）。
         }
         fun get(key: String, def: String) = p.getString(key, def)?.takeIf { it.isNotBlank() } ?: def
-        return Config(get("api", defaults.api), get("ak", defaults.ak), get("sk", defaults.sk), get("biz", defaults.biz))
+        return Config(get("api", defaults.api), get("ak", defaults.ak), get("sk", defaults.sk), get("biz", defaults.biz), p.getBoolean("auto", true))
     }
 
     fun save(context: Context, config: Config) {
@@ -159,34 +159,74 @@ internal object OssUpload {
         if (code != 200 && code != 201 && code != 204) throw IOException(ossError(code, text))
         val url = "$host/$key"
         Log.i(TAG, "诊断报告 $name（${file.length() / 1024} KB）已传到 OSS：$url")
-        // 手动传成功过一次，之后投屏结束就自动传（autoUpload）。
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("auto", true).putLong("lastAt", System.currentTimeMillis()).apply()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong("lastAt", System.currentTimeMillis()).apply()
         return url
     }
 
     /**
-     * 投屏结束时自动传：只在这个进程里手动传成功过（偏好里 `auto`）才做，两次至少隔 [MIN_INTERVAL_MILLIS]。
-     * 后台线程，不阻塞调用方；失败只记日志（界面上不打扰）。
+     * 自动传一份（后台线程，不阻塞调用方；失败只记日志，界面上不打扰）。
+     * 开关是偏好里的 `auto`（默认开）。两次至少隔 [MIN_INTERVAL_MILLIS]；没有 AK / SK（公开构建）什么都不做。
+     *
+     * 什么时候调：投屏结束（`onProjectionEnded`）必调；投屏中每 [PERIOD_MILLIS] 调一次（`onProjectionStarted` 起一个定时线程）。
+     * 「实时日志」在这套接口上做不了真正的流式——它只给 PostObject 凭证，每次上传都是一个完整的新文件——所以投屏中是定时整份重传。
      */
-    fun autoUpload(context: Context) {
+    fun autoUpload(context: Context, why: String) {
         val app = context.applicationContext ?: context
         val p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!p.getBoolean("auto", false)) return
-        val last = p.getLong("lastAt", 0L)
-        val now = System.currentTimeMillis()
-        if (now - last < MIN_INTERVAL_MILLIS) return
-        p.edit().putLong("lastAt", now).apply()
         val config = load(app)
-        if (!config.valid || config.ak.isEmpty() || config.sk.isEmpty()) return
+        if (!config.auto || !config.valid || config.ak.isEmpty() || config.sk.isEmpty()) return
+        synchronized(this) {
+            val now = System.currentTimeMillis()
+            if (now - p.getLong("lastAt", 0L) < MIN_INTERVAL_MILLIS || busy) return
+            busy = true
+            p.edit().putLong("lastAt", now).apply()
+        }
         Thread({
-            val r = runCatching { uploadReport(app, config) }
-            if (r.isSuccess) Log.i(TAG, "投屏结束自动传到 OSS：${r.getOrThrow()}")
-            else Log.w(TAG, "投屏结束自动传 OSS 失败：${r.exceptionOrNull()?.message}")
+            try {
+                val r = runCatching { uploadReport(app, config) }
+                if (r.isSuccess) Log.i(TAG, "$why：自动传到 OSS ${r.getOrThrow()}")
+                else Log.w(TAG, "$why：自动传 OSS 失败 ${r.exceptionOrNull()?.message}")
+            } finally {
+                busy = false
+            }
         }, "OpenHC-OssAuto").apply { isDaemon = true }.start()
     }
 
+    @Volatile
+    private var busy = false
+
+    /** 投屏开始了：起定时线程，投屏中每 [PERIOD_MILLIS] 自动传一份。 */
+    fun onProjectionStarted(context: Context) {
+        if (projecting) return
+        projecting = true
+        val app = context.applicationContext ?: context
+        Thread({
+            while (projecting) {
+                try {
+                    Thread.sleep(PERIOD_MILLIS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (!projecting) break
+                autoUpload(app, "投屏中")
+            }
+        }, "OpenHC-OssPeriod").apply { isDaemon = true }.start()
+    }
+
+    /** 投屏结束了：停定时线程，立刻传一份（手机还插着也行，不用 U 盘）。 */
+    fun onProjectionEnded(context: Context) {
+        projecting = false
+        autoUpload(context, "投屏结束")
+    }
+
+    @Volatile
+    private var projecting = false
+
     /** 两次自动传之间至少隔这么久（手机插着的时候每结束一次投屏都传，报告有二十几 MB）。 */
-    private const val MIN_INTERVAL_MILLIS = 3 * 60_000L
+    const val MIN_INTERVAL_MILLIS = 3 * 60_000L
+
+    /** 投屏中每隔这么久自动传一份（准实时：想边测边看，最多等这么久）。 */
+    const val PERIOD_MILLIS = 3 * 60_000L
 
     // ---------------- 内部 ----------------
 
