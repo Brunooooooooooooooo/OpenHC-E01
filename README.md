@@ -6,7 +6,7 @@
 
 亿咖通 ECARX、GKUI 19、FS11、MT6735、Android 5.1 / API 22。
 
-═══ 系统信息 ═══
+═══ 测试车机系统信息 ═══
 
 Android: 5.1 (API 22)
 
