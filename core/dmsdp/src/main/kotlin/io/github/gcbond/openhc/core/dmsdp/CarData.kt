@@ -22,6 +22,16 @@ object CarData {
     /** 515：音频元数据。手机 → 车机，播放状态变了就发（前提是 514 拿到授权）。给仪表/HUD 显示用。 */
     const val TYPE_AUDIO_METADATA = 515
 
+    /** 517：导航元数据（目的地、剩余距离、时间等），手机 → 车机，给仪表 / HUD 显示用。我们只回确认，内容进诊断原文。 */
+    const val TYPE_NAVIGATION_METADATA = 517
+
+    /**
+     * 515 / 517 的确认（车机 → 手机，同一条 type 回）：华为要求车机逐条确认，`RespCode` 100000 表示成功；
+     * 不回的话手机后续不再推送（OpenHC-4.4 在 ECARX 车机上跑通的做法，2026-12-03 对照后补上）。
+     */
+    val MEDIA_METADATA_ACK: ByteArray = "{\"MediaDataResp\":{\"RespCode\":100000}}".toByteArray(Charsets.UTF_8)
+    val NAVIGATION_METADATA_ACK: ByteArray = "{\"NavigationDataResp\":{\"RespCode\":100000}}".toByteArray(Charsets.UTF_8)
+
     /** 请求位掩码：媒体 | 通话 | 导航（线上见过的值是 7，三样一起要；只要媒体时手机怎么回还没实测）。 */
     const val REQUEST_ALL = 7
 

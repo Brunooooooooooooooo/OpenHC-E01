@@ -208,6 +208,13 @@ class WirelessController(
     private var lastWiredActive = false
 
     /**
+     * E01：车机拨了手机、整段没听到手机回音（守护进程也没报「拨通了」）——多半是拨早了（2026-12-02 实车：手机蓝牙刚连上、
+     * 电话簿还在同步）。隔 [E01BT_REDIAL_DELAY_MS] 再拨一次，每次蓝牙连接最多补拨 [E01BT_MAX_REDIALS] 次（[redialsThisConnection]）。
+     */
+    private var redial: Runnable? = null
+    private var redialsThisConnection = 0
+
+    /**
      * 热点提前开好：认证通过才申请时正赶上手机关掉自己的热点、车机 WiFi 刚断，实测安卓 10 车机上系统一直不回话。
      * 什么时候开、什么时候关见 [syncHotspotStandby]。
      */
@@ -258,6 +265,15 @@ class WirelessController(
         fetch = { max -> E01BtDaemonLog.tail(max) },
         emit = { line -> Log.i(BT_LOG_TAG, "蓝牙组件：$line") },
     )
+
+    /**
+     * 诊断页的拨号 / 监听测试不经过无线连接，要抄蓝牙组件的日志得自己开窗（2026-12-02 实车：后两次「监听 FE35」没有
+     * 守护进程行，就是因为它只盖在上一次无线连接开的 180 秒窗里）。到 [nowMillis] + [millis] 为止，任意线程可调。
+     */
+    fun traceDaemonLog(millis: Long) {
+        btLogPump.window(SystemClock.elapsedRealtime(), millis)
+        Log.i(TAG, "开始抄蓝牙组件日志 ${millis / 1000} 秒（诊断页测试开的窗）")
+    }
 
     // ---------------------------------------------------------------- E01：状态和轮询（拨号规则见下面「车机拨手机」一节）
 
@@ -871,6 +887,8 @@ class WirelessController(
         val fresh = connected - btSeen
         btSeen = connected
         if (fresh.isEmpty()) return
+        // 新的一次蓝牙连接：补拨的次数重新算。
+        redialsThisConnection = 0
         if (userStopped) {
             Log.i(TAG, "点过停止，手机连上车机蓝牙也不自动拨（${fresh.joinToString { MacText.mask(it) }}）")
             return
@@ -1554,6 +1572,29 @@ class WirelessController(
         }
         // 点「开始」时车机拨通了手机、手机却没跟着连（没确认、要输码……）：再亮一次二维码等扫码，这次不拨，不会来回重复。
         val reason = (current.causes.result() as? WirelessEndCause.Session)?.reason
+        // E01：拨了、手机整段没回音、守护进程没报「拨通了」→ 隔一会儿补拨一次（不是用户停的、没投屏过、有线没在进行）。
+        val verdict = current.controlDialer?.dialVerdict
+        val silentDial = current.车机蓝牙组件 && current.dial != null && current.stopReason == null && !current.projected &&
+            verdict?.startsWith("拨通了") != true
+        if (silentDial && redialsThisConnection < E01BT_MAX_REDIALS && !wirelessPrefs.wiredOnly && !wiredActive()) {
+            val address = current.dial!!.address
+            redialsThisConnection++
+            Log.i(
+                TAG,
+                "车机拨了手机（${MacText.mask(address)}）但整段没听到手机回音（守护进程结论：${verdict ?: "没给出"}），" +
+                    "${E01BT_REDIAL_DELAY_MS / 1000} 秒后补拨一次（这次蓝牙连接第 $redialsThisConnection 次，最多 $E01BT_MAX_REDIALS 次）",
+            )
+            redial?.let { handler.removeCallbacks(it) }
+            val task = Runnable {
+                redial = null
+                if (userStopped) return@Runnable
+                beginReconnect(address, "上一次拨号没听到手机回音，补拨", preemptWired = false)
+            }
+            redial = task
+            handler.postDelayed(task, E01BT_REDIAL_DELAY_MS)
+            refreshIdleStatus("${E01BT_REDIAL_DELAY_MS / 1000} 秒后补拨一次手机")
+            return
+        }
         if (current.dial != null && current.stopReason == null && !current.projected && reason is WirelessEndReason.ReconnectFailed &&
             !wirelessPrefs.wiredOnly && !wiredActive()
         ) {
@@ -1673,6 +1714,10 @@ class WirelessController(
     const val BT_LOG_TAG = "OpenHC-Bt"
     const val E01BT_LOG_POLL_MS = 2_000L
     const val E01BT_LOG_WINDOW_MS = 180_000L
+
+    /** E01：拨了没听到手机回音，隔多久补拨（见 [redial]）。 */
+    const val E01BT_REDIAL_DELAY_MS = 15_000L
+    const val E01BT_MAX_REDIALS = 1
 
         /** E01：多久问一次车机蓝牙服务。 */
         const val E01BT_POLL_MS = 2_000L

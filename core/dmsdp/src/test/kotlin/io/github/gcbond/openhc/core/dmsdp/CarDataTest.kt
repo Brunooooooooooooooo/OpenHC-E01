@@ -13,6 +13,13 @@ class CarDataTest {
         assertEquals("{\"RequestAAData\":1}", String(CarData.requestAudioMetadata(1), Charsets.UTF_8))
         assertEquals(514, CarData.TYPE_AA_DATA_REQUEST)
         assertEquals(515, CarData.TYPE_AUDIO_METADATA)
+        assertEquals(517, CarData.TYPE_NAVIGATION_METADATA)
+    }
+
+    @Test
+    fun metadataAcksAreTheDocumentedReplies() {
+        assertEquals("{\"MediaDataResp\":{\"RespCode\":100000}}", String(CarData.MEDIA_METADATA_ACK, Charsets.UTF_8))
+        assertEquals("{\"NavigationDataResp\":{\"RespCode\":100000}}", String(CarData.NAVIGATION_METADATA_ACK, Charsets.UTF_8))
     }
 
     @Test

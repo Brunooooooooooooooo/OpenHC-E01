@@ -7,10 +7,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * 声道设置改了要马上生效：设置页「声道测试」改完调 [changed]，正在放声音的 [AudioOutput] 听到就把那一路的播放器关掉，
- * 下一包声音到来时按新设置重建（不用重连）。进程内的事，任意线程可调。
+ * 下一包声音到来时按新设置重建（不用重连）。「导航出声时压低音乐」改了调 [duckChanged]，只重算音量。进程内的事，任意线程可调。
  */
 object AudioChannelLive {
     private val listeners = CopyOnWriteArrayList<(AudioUsage) -> Unit>()
+    private val duckListeners = CopyOnWriteArrayList<() -> Unit>()
 
     fun listen(listener: (AudioUsage) -> Unit) {
         listeners.add(listener)
@@ -18,10 +19,20 @@ object AudioChannelLive {
 
     fun ignore(listener: (AudioUsage) -> Unit) {
         listeners.remove(listener)
+        duckListeners.clear()
     }
 
     fun changed(usage: AudioUsage) {
         for (listener in listeners) listener(usage)
+    }
+
+    /** 「导航出声时压低音乐」改了：只重算音量，不动播放器。 */
+    fun listenDuck(listener: () -> Unit) {
+        duckListeners.add(listener)
+    }
+
+    fun duckChanged() {
+        for (listener in duckListeners) listener()
     }
 }
 

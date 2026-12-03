@@ -35,7 +35,7 @@ package io.github.gcbond.openhc.platform.media
  *
  * 不是线程安全的：调用方在同一个线程上串行调用。时间是单调时钟毫秒。
  */
-class AudioFocusPolicy(private val systemDucks: Boolean) {
+class AudioFocusPolicy(private val systemDucks: Boolean, private var duckOwnTransient: Boolean = true) {
 
     /** 申请哪种焦点；[strength] 越大越强（长期 > 短暂 > 短暂并压低别人）。 */
     enum class Gain(val label: String, val strength: Int) {
@@ -75,8 +75,12 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
     /** 系统给的焦点变化。 */
     enum class Change { GAIN, LOSS, LOSS_TRANSIENT, LOSS_TRANSIENT_CAN_DUCK }
 
-    /** 申请的结果。 */
-    enum class Result { GRANTED, DELAYED, FAILED }
+    /**
+     * 申请的结果。[SELF_GRANTED] 是执行方给的：系统回了「要等」，可挡着的正是我们自己替手机拿着的媒体焦点
+     * （车机不给同一个应用、同一个流上的第二个焦点，2026-12-02 实车日志：导航每次都「要等」、被静音到放弃），
+     * 这时不等了，这一路照常出声，媒体由我们自己压低（[duckOwnTransient]）。
+     */
+    enum class Result { GRANTED, SELF_GRANTED, DELAYED, FAILED }
 
     /** 手机的通话状态。 */
     enum class CallPhase(val label: String) {
@@ -108,6 +112,9 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         IDLE,
         HELD,
 
+        /** 系统要等，但我们自己给了（见 [Result.SELF_GRANTED]）：照常出声，媒体压低。 */
+        SELF_HELD,
+
         /** 申请结果是「要等」，等系统给焦点。 */
         DELAYED,
         LOST_TRANSIENT,
@@ -117,7 +124,7 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         LOST,
         ;
 
-        val active: Boolean get() = this == HELD || this == DELAYED || this == LOST_TRANSIENT || this == DUCKED
+        val active: Boolean get() = this == HELD || this == SELF_HELD || this == DELAYED || this == LOST_TRANSIENT || this == DUCKED
     }
 
     private class Slot(val usage: AudioUsage) {
@@ -244,6 +251,12 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
                 setLevel(slot, Level.NORMAL, out)
                 if (usage == AudioUsage.MEDIA) tellPhoneGained(out)
             }
+            Result.SELF_GRANTED -> {
+                slot.state = State.SELF_HELD
+                slot.clearSelf()
+                setLevel(slot, Level.NORMAL, out)
+                applyAll(out)
+            }
             Result.DELAYED -> {
                 slot.state = State.DELAYED
                 setLevel(slot, Level.MUTED, out)
@@ -265,6 +278,7 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         val slot = slot(usage)
         val out = ArrayList<Command>(3)
         if (!slot.state.active || consumeSelfChange(slot, change)) return out
+        val wasSelf = slot.state == State.SELF_HELD
         val media = usage == AudioUsage.MEDIA
         when (change) {
             Change.GAIN -> {
@@ -291,6 +305,7 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
                 if (media) tellPhone(PhoneChange.DUCK, out)
             }
         }
+        if (wasSelf) applyAll(out)
         update(nowMillis, out)
         return out
     }
@@ -397,12 +412,15 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         for (slot in slots.values) {
             val at = releaseAt(slot) ?: continue
             if (nowMillis < at) continue
+            val wasSelf = slot.state == State.SELF_HELD
             out += Command.Abandon(slot.usage)
             slot.state = State.IDLE
             slot.gain = null
             slot.phoneAbandonedAt = null
             slot.clearSelf()
             setLevel(slot, Level.NORMAL, out)
+            // 自己给的那一路放完了，媒体的压低要跟着解除。
+            if (wasSelf) applyAll(out)
             // 手机自己放弃的，不用再告诉它接着放。
             if (slot.usage == AudioUsage.MEDIA) phoneToldLoss = false
         }
@@ -454,12 +472,14 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         apply(slot, out)
     }
 
-    /** 焦点、通话、语音助手合起来，取最低的那一档；变了才下发。 */
+    /** 焦点、通话、语音助手、我们自己给的短暂几路合起来，取最低的那一档；变了才下发。 */
     private fun apply(slot: Slot, out: MutableList<Command>) {
         var level = slot.focusLevel
         if (slot.usage == AudioUsage.MEDIA) {
             if (callPhase != CallPhase.IDLE) {
                 level = Level.MUTED
+            } else if (selfGrantedAny() && duckOwnTransient && level == Level.NORMAL) {
+                level = Level.DUCKED
             } else if (assistantUntil != null && level == Level.NORMAL) {
                 level = Level.DUCKED
             }
@@ -467,6 +487,16 @@ class AudioFocusPolicy(private val systemDucks: Boolean) {
         if (slot.applied == level) return
         slot.applied = level
         out += Command.Volume(slot.usage, level)
+    }
+
+    private fun selfGrantedAny(): Boolean = slots.values.any { it.state == State.SELF_HELD }
+
+    /** 设置页改了「导航出声时压低音乐」：马上按新设置重新算一遍音量。关掉 = 手机播报时已经自己把音乐压低了，我们不再压一遍。 */
+    fun setDuckOwnTransient(enabled: Boolean): List<Command> {
+        val out = ArrayList<Command>(1)
+        duckOwnTransient = enabled
+        applyAll(out)
+        return out
     }
 
     private fun applyAll(out: MutableList<Command>) {

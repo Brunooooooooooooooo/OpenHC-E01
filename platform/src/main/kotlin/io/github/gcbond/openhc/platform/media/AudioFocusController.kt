@@ -18,7 +18,7 @@ import java.util.EnumMap
  *   压低交给系统做）；更低的版本用老接口按流类型申请，压低由我们自己做。
  * - [close] 放掉全部焦点、停线程；之后的调用都不再生效。
  */
-class AudioFocusController(context: Context, private val listener: Listener) : Closeable {
+class AudioFocusController(context: Context, private val listener: Listener, duckOwnTransient: Boolean = true) : Closeable {
 
     interface Listener {
         /** 这个用途的播放器该用的音量（0～1）。 */
@@ -40,7 +40,7 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val thread = HandlerThread("OpenHC-AudioFocus").also { it.start() }
     private val handler = Handler(thread.looper)
-    private val policy = AudioFocusPolicy(systemDucks = false)
+    private val policy = AudioFocusPolicy(systemDucks = false, duckOwnTransient = duckOwnTransient)
 
     // 以下只在自己的线程上访问。
     private val listeners = EnumMap<AudioUsage, AudioManager.OnAudioFocusChangeListener>(AudioUsage::class.java)
@@ -106,8 +106,17 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
             when (command) {
                 is AudioFocusPolicy.Command.Request -> {
                     val result = request(command.usage, command.gain)
-                    listener.onLog("音频焦点：$command → ${result.label()}")
-                    execute(policy.requestResult(command.usage, result, now()))
+                    val effective = if (result == AudioFocusPolicy.Result.DELAYED && blockedByOwnMedia(command.usage)) {
+                        listener.onLog(
+                            "音频焦点：系统要等（车机不给同一个应用、同一个流上的第二个焦点，2026-12-02 实车日志都是这样），" +
+                                "挡着的是我们自己替手机拿着的媒体焦点：不等了，${command.usage.label}照常出声，音乐由我们压低",
+                        )
+                        AudioFocusPolicy.Result.SELF_GRANTED
+                    } else {
+                        result
+                    }
+                    listener.onLog("音频焦点：$command → ${effective.label()}")
+                    execute(policy.requestResult(command.usage, effective, now()))
                 }
                 is AudioFocusPolicy.Command.Abandon -> {
                     abandon(command.usage)
@@ -124,6 +133,17 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
             }
         }
     }
+
+    /**
+     * 短暂类（导航、提示、铃声、通话）的申请被系统「要等」，而我们正替手机拿着媒体焦点：多半就是它挡的（车机对同一个应用、
+     * 同一个流上的第二个申请不给，只让它等）。通话中不让：那时该等的是车机通话。
+     */
+    private fun blockedByOwnMedia(usage: AudioUsage): Boolean =
+        usage != AudioUsage.MEDIA && usage != AudioUsage.CALL &&
+            policy.holds(AudioUsage.MEDIA) && !policy.holds(AudioUsage.CALL)
+
+    /** 设置页改了「导航出声时压低音乐」。 */
+    fun setDuckOwnTransient(enabled: Boolean) = post { policy.setDuckOwnTransient(enabled) }
 
     private fun request(usage: AudioUsage, gain: AudioFocusPolicy.Gain): AudioFocusPolicy.Result {
         val manager = audioManager ?: return AudioFocusPolicy.Result.FAILED
@@ -196,6 +216,7 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
 
         fun AudioFocusPolicy.Result.label(): String = when (this) {
             AudioFocusPolicy.Result.GRANTED -> "拿到"
+            AudioFocusPolicy.Result.SELF_GRANTED -> "系统要等，自己给（音乐由我们压低）"
             AudioFocusPolicy.Result.DELAYED -> "要等（稍后给）"
             AudioFocusPolicy.Result.FAILED -> "被拒绝"
         }

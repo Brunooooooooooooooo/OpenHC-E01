@@ -426,4 +426,71 @@ class AudioFocusPolicyTest {
         policy.callStateChanged(AudioFocusPolicy.CallPhase.RINGING, 40_100)
         assertEquals(emptyList(), policy.assistantStateChanged(false, 40_200).filterIsInstance<Command.Volume>(), "通话中仍静音")
     }
+    // ---------------- 2026-12-02 实车：车机对同一个应用、同一个流上的第二个申请回「要等」 ----------------
+
+    private fun AudioFocusPolicy.selfGranted(commands: List<Command>, now: Long): List<Command> {
+        val all = ArrayList(commands)
+        for (c in commands) if (c is Command.Request) all += requestResult(c.usage, Result.SELF_GRANTED, now)
+        return all
+    }
+
+    @Test
+    fun delayedNavigationWhileWeHoldMediaIsGrantedByOurselvesAndDucksMedia() {
+        val policy = AudioFocusPolicy(systemDucks = false)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        // 系统回「要等」，执行方改为自己给：导航正常出声，不静音；媒体压低。
+        assertEquals(
+            // 这一路音量本来就是「正常」，不用再发一条；媒体从正常变压低才发。
+            listOf(Command.Request(nav, Gain.TRANSIENT_MAY_DUCK), Command.Volume(media, Level.DUCKED)),
+            policy.selfGranted(policy.phoneRequested(nav, 100), 100),
+        )
+        // 手机放弃导航、导航放完之后媒体恢复。
+        policy.phoneAbandoned(nav, 300)
+        val out = policy.onTick(600)
+        assertTrue(Command.Abandon(nav) in out, out.toString())
+        assertTrue(Command.Volume(media, Level.NORMAL) in out, out.toString())
+    }
+
+    @Test
+    fun selfGrantedNavigationDoesNotDuckMediaWhenThePhoneAlreadyDoes() {
+        val policy = AudioFocusPolicy(systemDucks = false, duckOwnTransient = false)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        assertEquals(
+            listOf(Command.Request(nav, Gain.TRANSIENT_MAY_DUCK)),
+            policy.selfGranted(policy.phoneRequested(nav, 100), 100),
+        )
+        // 中途改成压低：马上压；再关掉：马上恢复。
+        assertEquals(listOf(Command.Volume(media, Level.DUCKED)), policy.setDuckOwnTransient(true))
+        assertEquals(listOf(Command.Volume(media, Level.NORMAL)), policy.setDuckOwnTransient(false))
+        policy.setDuckOwnTransient(true)
+        policy.phoneAbandoned(nav, 200)
+        val out = policy.onTick(600)
+        assertTrue(Command.Volume(media, Level.NORMAL) in out, out.toString())
+    }
+
+    @Test
+    fun selfGrantedNavigationDoesNotLiftMediaMutedByCallAndUnducksAfterSystemGrants() {
+        val policy = AudioFocusPolicy(systemDucks = false)
+        policy.granted(policy.phoneRequested(media, 0), 0)
+        policy.selfGranted(policy.phoneRequested(nav, 100), 100)
+        // 通话中媒体本来就静音：自己给的导航不能把它抬成压低；挂断后导航还在，媒体回到压低。
+        val active = policy.granted(policy.callStateChanged(AudioFocusPolicy.CallPhase.ACTIVE, 150), 150)
+        assertTrue(Command.Volume(media, Level.MUTED) in active, active.toString())
+        val idle = policy.granted(policy.callStateChanged(AudioFocusPolicy.CallPhase.IDLE, 400), 400)
+        assertTrue(Command.Volume(media, Level.DUCKED) in idle, idle.toString())
+        // 系统后来把焦点给了导航：导航转为正常持有；导航结束后媒体不再因为我们压低。
+        assertEquals(listOf(Command.Volume(media, Level.NORMAL)), policy.focusChanged(nav, Change.GAIN, 500))
+        val gone = policy.phoneAbandoned(nav, 600)
+        assertTrue(Command.Abandon(nav) in gone, gone.toString())
+        val end = policy.onTick(1_100)
+        assertTrue(Command.Volume(media, Level.DUCKED) !in end, end.toString())
+    }
+
+    @Test
+    fun realDelayedNavStaysMutedWhenWeDoNotHoldMedia() {
+        val policy = AudioFocusPolicy(systemDucks = false)
+        // 没替手机拿着媒体焦点时系统回「要等」：照旧静音等（车机通话等场景）。
+        assertEquals(listOf(Command.Request(nav, Gain.TRANSIENT_MAY_DUCK)), policy.phoneRequested(nav, 0))
+        assertEquals(listOf(Command.Volume(nav, Level.MUTED)), policy.requestResult(nav, Result.DELAYED, 0))
+    }
 }

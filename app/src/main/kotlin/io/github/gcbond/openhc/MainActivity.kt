@@ -1214,6 +1214,7 @@ private lateinit var projectionPausedCard: LinearLayout
                 return@launch
             }
             Toast.makeText(this@MainActivity, "正在拨 ${io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.selectorName(selector)}，等 8 秒…", android.widget.Toast.LENGTH_SHORT).show()
+            wireless.traceDaemonLog(60_000L)
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.run(selector, target)
             }
@@ -1226,6 +1227,8 @@ private lateinit var projectionPausedCard: LinearLayout
         val plain = selector == io.github.gcbond.openhc.platform.bluetooth.E01BtDialer.SELECTOR_LISTEN_PLAIN
         lifecycleScope.launch {
             Toast.makeText(this@MainActivity, "开始监听 FE35（${if (plain) "不发广播" else "发广播"}），等手机拨入（30 秒）", android.widget.Toast.LENGTH_LONG).show()
+            // 守护进程的行（连入、认证、断开）只打在系统日志里：自己开窗抄，别靠上一次无线连接留下的窗。
+            wireless.traceDaemonLog(120_000L)
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                 runCatching { io.github.gcbond.openhc.platform.bluetooth.E01BtDialProbe.listen(selector) }
                     .getOrElse { "监听测试出错：${it.javaClass.simpleName}：${it.message}" }

@@ -76,7 +76,20 @@ internal object AudioChannelScreen {
             body.addView(section(context, wide, dp, prefs, usage, selected))
         }
         body.addView(text(context, wide,
-            "压低音乐：导航一出声我们把音乐压到三成，这是我们做的；切到 10 号后车机可能自己也会压，会不会压两遍要听了才知道。", dp))
+            "压低音乐：导航一出声我们把音乐压到三成。车机不给同一个应用里的第二个声音焦点，导航出声时这个压低只能我们自己做；" +
+                "手机播报导航时可能已经自己把音乐压低了，那就关掉下面这个，免得压两遍。改完当场生效。", dp))
+        val duck = Button(context)
+        val duckRefresh = {
+            duck.text = (if (prefs.navDuckMedia) "● " else "") + (if (prefs.navDuckMedia) "导航出声时压低音乐：开" else "导航出声时压低音乐：关")
+            Unit
+        }
+        duck.setOnClickListener {
+            prefs.navDuckMedia = !prefs.navDuckMedia
+            duckRefresh()
+            AudioChannelLive.duckChanged()
+        }
+        duckRefresh()
+        body.addView(duck, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         return root
     }
 

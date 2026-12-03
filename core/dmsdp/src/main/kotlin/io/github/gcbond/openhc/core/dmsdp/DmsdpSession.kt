@@ -593,8 +593,15 @@ class DmsdpSession(
             // 514 的回复和 515 音频元数据：仪表音乐卡片的数据源（见 [CarData]）。
             record.module == CarData.MODULE && record.type == CarData.TYPE_AA_DATA_REQUEST ->
                 out.event(DmsdpEvent.MetadataAuthReply(record.data))
-            record.module == CarData.MODULE && record.type == CarData.TYPE_AUDIO_METADATA ->
+            record.module == CarData.MODULE && record.type == CarData.TYPE_AUDIO_METADATA -> {
+                // 华为要求逐条确认，不回手机后续不再推（见 [CarData.MEDIA_METADATA_ACK]）。
+                sendRecord(record.module, CarData.TYPE_AUDIO_METADATA, CarData.MEDIA_METADATA_ACK, out)
                 out.event(DmsdpEvent.AudioMetadata(record.data, CarData.parseAudioMetadata(record.data)))
+            }
+            record.module == CarData.MODULE && record.type == CarData.TYPE_NAVIGATION_METADATA -> {
+                sendRecord(record.module, CarData.TYPE_NAVIGATION_METADATA, CarData.NAVIGATION_METADATA_ACK, out)
+                out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+            }
             else -> out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
         }
     }

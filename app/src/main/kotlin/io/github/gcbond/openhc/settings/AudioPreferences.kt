@@ -65,6 +65,15 @@ class AudioPreferences(context: Context) {
         get() = AudioStreamChoice.normalize(prefs.getInt(KEY_NAVIGATION_STREAM, AudioStreamChoice.AUTO))
         set(value) = prefs.edit { putInt(KEY_NAVIGATION_STREAM, AudioStreamChoice.normalize(value)) }
 
+    /**
+     * 导航、提示这类短暂的声音出声时，我们把正在放的音乐压低（三成）。默认开。车机不给同一个应用里的第二个焦点时
+     * 压低只能我们自己做（见 `AudioFocusPolicy.Result.SELF_GRANTED`）；手机播报导航时要是已经自己把音乐压低了，
+     * 关掉这个免得压两遍。当场生效。
+     */
+    var navDuckMedia: Boolean
+        get() = prefs.getBoolean(KEY_NAV_DUCK_MEDIA, true)
+        set(value) = prefs.edit { putBoolean(KEY_NAV_DUCK_MEDIA, value) }
+
     /** 车机麦克风交给手机（打电话、语音助手）。默认开；没有录音权限时照样不声明。 */
     var micEnabled: Boolean
         get() = prefs.getBoolean(KEY_MIC_ENABLED, true)
@@ -153,6 +162,7 @@ class AudioPreferences(context: Context) {
         private const val KEY_LOW_LATENCY = "debug_low_latency"
         private const val KEY_MEDIA_STREAM = "media_stream"
         private const val KEY_NAVIGATION_STREAM = "navigation_stream"
+        private const val KEY_NAV_DUCK_MEDIA = "nav_duck_media"
         private const val KEY_MIC_ENABLED = "mic_enabled"
         private const val KEY_MIC_PROFILE = "debug_mic_profile"
         private const val KEY_MIC_ASKED = "mic_permission_asked"

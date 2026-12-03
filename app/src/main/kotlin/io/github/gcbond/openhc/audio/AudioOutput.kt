@@ -75,8 +75,17 @@ internal class AudioOutput(
         }
     }
 
+    /** 「导航出声时压低音乐」改了：焦点控制已经建了的话当场重算音量（没建的话建的时候按新设置来）。 */
+    private val duckListener: () -> Unit = {
+        val duck = prefs.navDuckMedia
+        val controller = synchronized(lock) { focus }
+        controller?.setDuckOwnTransient(duck)
+        Log.i(TAG, "[$attemptId] 导航出声时压低音乐：${if (duck) "开" else "关"}${if (controller == null) "（还没放声音，下次按这个来）" else ""}")
+    }
+
     init {
         AudioChannelLive.listen(channelListener)
+        AudioChannelLive.listenDuck(duckListener)
     }
 
     /** 抓包到第一次有音频回调时才建（没声明扬声器、手机没要声音的连接不用开线程和文件）。 */
@@ -263,7 +272,7 @@ internal class AudioOutput(
 
     /** 焦点控制在第一次用到时才建（没有声音的连接不开线程）。连接关掉之后为 null。 */
     private fun focusController(): AudioFocusController? = synchronized(lock) {
-        focus ?: if (closed) null else AudioFocusController(app, FocusListener()).also { focus = it }
+        focus ?: if (closed) null else AudioFocusController(app, FocusListener(), prefs.navDuckMedia).also { focus = it }
     }
 
     private inner class FocusListener : AudioFocusController.Listener {
