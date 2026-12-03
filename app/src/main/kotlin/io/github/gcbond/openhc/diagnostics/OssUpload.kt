@@ -62,9 +62,14 @@ internal object OssUpload {
     }
 
     /** 上传凭证（接口的 result）。 */
-    class Ticket(val host: String, val policy: String, val keyId: String, val signature: String, val token: String, val domain: String) {
-        /** 对象名的约束：policy 里有 `starts-with $key` 就按它当前缀；有精确 `key` 就用它；都没有用调用方给的。 */
+    class Ticket(val host: String, val policy: String, val keyId: String, val signature: String, val token: String, val domain: String, val serverKey: String) {
+        /**
+         * 对象名。2026-12-03 模拟器实测：只靠解析 policy 里的 `starts-with $key` 在设备上没对上（OSS 回 403「Policy Condition failed」），
+         * 所以先用服务端给的 `key` 的目录当前缀（`tmp/outbound/20261202/xxxx.txt` → `tmp/outbound/20261202/`），再退到 policy，再退到调用方给的名字。
+         */
         fun resolveKey(wanted: String): String {
+            val dir = serverKey.substringBeforeLast('/', "")
+            if (dir.isNotEmpty()) return "$dir/$wanted"
             try {
                 val conditions = JSONArray(String(android.util.Base64.decode(policy, android.util.Base64.DEFAULT), Charsets.UTF_8))
                 for (i in 0 until conditions.length()) {
@@ -73,13 +78,20 @@ internal object OssUpload {
                     if (c is JSONArray && c.length() == 3 && (c.optString(0) == "eq" || c.optString(0) == "exact") && c.optString(1) == "\$key") return c.optString(2)
                     if (c is JSONObject && c.has("key")) return c.optString("key")
                 }
-            } catch (_: Exception) {
-                // policy 解不开：按调用方给的名字。
+            } catch (e: Exception) {
+                Log.w(TAG, "policy 解不开（${e.javaClass.simpleName}: ${e.message}），对象名用 $wanted")
             }
             return wanted
         }
 
         val fileHost: String get() = domain.ifBlank { host }
+    }
+
+    /** OSS 的错误回复是 XML，只把 Code / Message 提出来，别把 `<?xml…` 一行顶在界面上。 */
+    private fun ossError(code: Int, text: String): String {
+        val c = Regex("<Code>(.*?)</Code>").find(text)?.groupValues?.get(1)
+        val m = Regex("<Message>(.*?)</Message>", RegexOption.DOT_MATCHES_ALL).find(text)?.groupValues?.get(1)
+        return if (c != null) "OSS HTTP $code：$c ${m?.trim() ?: ""}".trim() else "OSS HTTP $code：${text.take(160)}"
     }
 
     /** 取一次凭证（也当「测试」用）。阻塞。 */
@@ -98,18 +110,22 @@ internal object OssUpload {
             signature = r.optString("Signature").ifEmpty { r.optString("signature") },
             token = r.optString("xOssSecurityToken").ifEmpty { r.optString("x-oss-securityToken") }.ifEmpty { r.optString("securityToken") },
             domain = r.optString("customDomain"),
+            serverKey = r.optString("key"),
         )
         if (t.host.isBlank() || t.policy.isBlank()) throw IOException("接口返回里缺 host / policy：${text.take(160)}")
         return t
     }
 
-    /** 把诊断报告传上去；返回文件地址。阻塞。 */
+    /** 把诊断报告传上去；返回文件地址。阻塞。失败也记一行日志（界面上那行容易看不见）。 */
     fun uploadReport(context: Context, config: Config): String {
         // 报告先落到缓存文件，再边读边发（日志保留量到 24MB 以后整份放内存会把车机的堆撑爆）。
         val file = File(context.cacheDir, "oss-report.tmp")
         try {
             DiagnosticsExport.reportToFile(context, file)
             return uploadFile(context, config, file, DiagnosticsExport.reportName())
+        } catch (e: Exception) {
+            Log.w(TAG, "诊断报告传 OSS 失败：${e.message}")
+            throw e
         } finally {
             file.delete()
         }
@@ -117,7 +133,9 @@ internal object OssUpload {
 
     private fun uploadFile(context: Context, config: Config, file: File, name: String): String {
         val t = ticket(config)
-        val key = t.resolveKey("e01link/$name")
+        val key = t.resolveKey(name)
+        val host = t.fileHost.trimEnd('/')
+        Log.i(TAG, "往 $host 传：key=$key，${file.length() / 1024} KB")
         val boundary = "----E01Link" + System.currentTimeMillis().toString(16)
         val head = ByteArrayOutputStream()
         fun part(n: String, value: String) {
@@ -133,13 +151,12 @@ internal object OssUpload {
         val headBytes = head.toByteArray()
         val tailBytes = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
         val length = headBytes.size + file.length() + tailBytes.size
-        val host = t.fileHost.trimEnd('/')
         val (code, text) = http(host, "POST", length, mapOf("Content-Type" to "multipart/form-data; boundary=$boundary")) { out ->
             out.write(headBytes)
             java.io.FileInputStream(file).use { it.copyTo(out, 64 * 1024) }
             out.write(tailBytes)
         }
-        if (code != 200 && code != 201 && code != 204) throw IOException("OSS HTTP $code：${text.take(160)}")
+        if (code != 200 && code != 201 && code != 204) throw IOException(ossError(code, text))
         val url = "$host/$key"
         Log.i(TAG, "诊断报告 $name（${file.length() / 1024} KB）已传到 OSS：$url")
         // 手动传成功过一次，之后投屏结束就自动传（autoUpload）。

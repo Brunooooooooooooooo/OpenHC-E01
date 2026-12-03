@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.2.33-e01（E01Link，2026-12-03 早上）
+- **OSS 对象名**：改用接口给的 `key` 的目录当前缀（`tmp/outbound/<日期>/<报告名>`）。之前只靠解析 policy 里的 `starts-with` 条件，设备上没对上，
+  OSS 回 403「Policy Condition failed」（12-03 在模拟器上抓到的）。
+- **结果看得见了**：弹窗整个表单套进滚动区（矮屏幕上底部被按钮行挡住），按完按钮自动滚到状态框，并用 Toast 弹一下结果；OSS 的错误只显示 Code / Message，
+  不再顶一行 `<?xml`；上传失败也记进日志（`OpenHC-OssUpload`）。
+- 在车主的安卓 5.1 模拟器上实测：「测试 OSS 接口」通，「传到 OSS」91KB 报告 0.4 秒传完，地址能下载。
+
 ## 0.2.32-e01（E01Link，2026-12-02 晚）——OSS 上传按真实返回修正（biz=outbound、字段名），见下条
 不用 U 盘也不用自己搭服务器的第三条路：开放接口取 OSS 上传凭证、直接传阿里云 OSS（车机维护人员给的那套）。没上车，等实车。
 - `OssUpload`：`GET <接口>?biz=<业务>&ext=txt`（请求头 appkey / timestamp / signature=md5(appkey+sk+timestamp)）拿 policy 等参数，

@@ -1399,11 +1399,21 @@ private lateinit var projectionPausedCard: LinearLayout
                 } else {
                     text.append("\n\n$out")
                 }
+                // 结果追加在这个框的最底下；框只露几行，不滚到底就像「没反应」（2026-12-03 模拟器实测）。
+                // 里面滚到底，再把整个表单滚到这个框，最后弹一下结果（刚打开弹窗那次不算，别把表单一上来就滚到底）。
+                if (!into) {
+                    text.post {
+                        (text.parent as? android.widget.ScrollView)?.fullScroll(android.view.View.FOCUS_DOWN)
+                        (text.parent?.parent as? android.widget.ScrollView)?.fullScroll(android.view.View.FOCUS_DOWN)
+                    }
+                    if (out.length in 1..600) android.widget.Toast.makeText(this@MainActivity, out.take(300), android.widget.Toast.LENGTH_LONG).show()
+                }
             }
         }
         uploadDialog = android.app.AlertDialog.Builder(this)
             .setTitle("导出：电脑 / 服务器")
-            .setView(column)
+            // 整个表单套进滚动区：模拟器 / 车机的屏幕矮，内容比窗口高时底下会被裁掉（2026-12-03 实测状态框下半截被按钮行挡住）。
+            .setView(android.widget.ScrollView(this@MainActivity).apply { addView(column) })
             .apply {
                 setPositiveButton("上传诊断报告", null)
                 setNeutralButton("找电脑", null)
