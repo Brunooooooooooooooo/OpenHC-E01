@@ -38,6 +38,7 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import io.github.gcbond.openhc.connection.DisplayPlan
 import io.github.gcbond.openhc.platform.instrument.DayNightSignal
+import io.github.gcbond.openhc.ui.AudioChannelScreen
 import io.github.gcbond.openhc.ui.Touch
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.audio.MicPermission
@@ -77,7 +78,7 @@ import java.util.Hashtable
 class MainActivity : AppCompatActivity() {
 
     private enum class StartKind { START, USB_ATTACHED, BOOT }
-    private enum class Screen { HOME, SETTINGS, PROJECTION, WIRELESS, DIAGNOSTICS }
+    private enum class Screen { HOME, SETTINGS, AUDIO, PROJECTION, WIRELESS, DIAGNOSTICS }
 
     private lateinit var settings: AppSettings
     private var pendingStart: StartKind? = null
@@ -499,6 +500,11 @@ private lateinit var projectionPausedCard: LinearLayout
                 updateFlyButton()
             }
         }
+        // 声道测试（0.2.36）：音乐、导航各放到车机哪个声道，逐个试听、当场生效。
+        val audioChannelButton = Button(this).apply {
+            text = "声道测试（音乐、导航放哪个声道，试听后当场生效）"
+            setOnClickListener { showScreen(Screen.AUDIO) }
+        }
         // 仪表音乐卡片：手机送来的曲目 / 歌手写到仪表（东软仪表媒体服务）。默认开；车机没这个服务时按了也没事。下次投屏生效。
         val clusterMediaToggle = Button(this).apply {
             text = "仪表音乐卡片（曲目、歌手上仪表）: " + if (settings.clusterMedia) "开" else "关"
@@ -586,6 +592,7 @@ private lateinit var projectionPausedCard: LinearLayout
         if (wide) {
             fullscreenToggle.textSize = 18f
             clusterFlyToggle.textSize = 18f
+            audioChannelButton.textSize = 18f
             uiScaleToggle.textSize = 18f
             fpsToggle.textSize = 18f
             settingsBtInfo.textSize = 17f
@@ -599,11 +606,13 @@ private lateinit var projectionPausedCard: LinearLayout
         settingsLayout.addView(fullscreenToggle)
         settingsLayout.addView(clusterFlyToggle)
         settingsLayout.addView(clusterMediaToggle)
+        settingsLayout.addView(audioChannelButton)
         settingsLayout.addView(settingsBtInfo)
         settingsLayout.addView(btInput)
         settingsLayout.addView(btSave)
         settingsScroll.addView(settingsLayout)
         flipper.addView(settingsScroll, 2)
+        flipper.addView(AudioChannelScreen.build(this, wide, { it }) { showScreen(Screen.SETTINGS) }, 4)
 
         // DIAGNOSTICS screen：顶上一行是标题和三个按钮（固定不动），报告在下面的滚动区里——报告再长，按钮也不会被顶出屏幕。
         val diagRoot = LinearLayout(this).apply {
@@ -1577,6 +1586,12 @@ private lateinit var projectionPausedCard: LinearLayout
             sb.appendLine("声音汇总（本次进程）:")
             sound.forEach { sb.appendLine("  $it") }
         }
+        // 声道设置（0.2.36 起）：选的和试听结果，车机认不认这个号看试听行
+        val channelPrefs = io.github.gcbond.openhc.settings.AudioPreferences(this).playbackTuning()
+        val mediaLabel = io.github.gcbond.openhc.audio.CarStreamNames.label(channelPrefs.mediaStream)
+        val navigationLabel = io.github.gcbond.openhc.audio.CarStreamNames.label(channelPrefs.navigationStream)
+        sb.appendLine("声道设置: 音乐 $mediaLabel / 导航 $navigationLabel")
+        io.github.gcbond.openhc.audio.AudioPreviewLog.report().forEach { sb.appendLine("  试听 $it") }
         sb.appendLine()
         sb.appendLine("═══ 无线连接状态 ═══")
         sb.appendLine("阶段: ${w.phase}")
@@ -2189,6 +2204,7 @@ private lateinit var projectionPausedCard: LinearLayout
             Screen.PROJECTION -> 1
             Screen.SETTINGS -> 2
             Screen.DIAGNOSTICS -> 3
+            Screen.AUDIO -> 4
         }
         // E01 适配：非投屏页面隐藏 SurfaceView，防止它无限重绘
         // （MT6735 上 SurfaceView 在 mHaveFrame=false 时会死循环 updateWindow，
@@ -2234,7 +2250,9 @@ private lateinit var projectionPausedCard: LinearLayout
     }
 
     override fun onBackPressed() {
-        if (currentScreen != Screen.HOME) {
+        if (currentScreen == Screen.AUDIO) {
+            showScreen(Screen.SETTINGS)
+        } else if (currentScreen != Screen.HOME) {
             showScreen(Screen.HOME)
         } else {
             super.onBackPressed()

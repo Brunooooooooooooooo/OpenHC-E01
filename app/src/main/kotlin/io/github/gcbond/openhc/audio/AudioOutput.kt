@@ -52,7 +52,32 @@ internal class AudioOutput(
     private val app: Context = context.applicationContext ?: context
     private val lock = Any()
     private val prefs = AudioPreferences(app)
-    private val tuning: AudioTuning = prefs.playbackTuning()
+
+    /** 连接开始时读一次；设置页「声道测试」改了音乐 / 导航行道时在 [channelListener] 里重读，当场生效。 */
+    private var tuning: AudioTuning = prefs.playbackTuning()
+
+    /**
+     * 声道设置改了：重读设置，把这一用途正在放声音的播放器关掉，下一包声音到来时 [streamFor] 按新设置重建。
+     * 在锁里只做摘除，关播放器出锁再做（同 [stopSession]）。连接关掉后 [closed] 为真，什么都不动。
+     */
+    private val channelListener: (AudioUsage) -> Unit = { usage ->
+        val gone = synchronized(lock) {
+            tuning = prefs.playbackTuning()
+            if (closed) {
+                emptyList()
+            } else {
+                streams.values.filter { it.usage == usage }.also { list -> for (stream in list) streams.remove(stream.key) }
+            }
+        }
+        for (stream in gone) {
+            Log.i(TAG, "[$attemptId] 声道设置改了（${usage.label}），关掉旧播放器重建：${stream.label()}")
+            stream.finish()
+        }
+    }
+
+    init {
+        AudioChannelLive.listen(channelListener)
+    }
 
     /** 抓包到第一次有音频回调时才建（没声明扬声器、手机没要声音的连接不用开线程和文件）。 */
     private var capture: AudioCapture? = null
@@ -220,6 +245,7 @@ internal class AudioOutput(
             closed = true
             streams.values.toList().also { streams.clear() }
         }
+        AudioChannelLive.ignore(channelListener)
         for (stream in all) stream.finish()
         // 每一路收了多少、放出来没有，写进日志文件：进程之后挂了、没来得及导出，这几行也还在。
         for (line in AudioSummary.report("#$attemptId ")) Log.i(TAG, "[$attemptId] 会话声音汇总 $line")
@@ -364,7 +390,8 @@ internal class AudioOutput(
         Log.i(
             TAG,
             "[$attemptId] 建播放器：${stream.label()}，$format，音轨用途 ${usage.label}" +
-                "（按载荷判断是 ${packet.codec.label}，声明的是 ${info.codec.label}）；${stream.player.tuning}",
+                "（按载荷判断是 ${packet.codec.label}，声明的是 ${info.codec.label}）；声道设置 媒体 ${CarStreamNames.label(tuning.mediaStream)}、" +
+                "导航 ${CarStreamNames.label(tuning.navigationStream)}；${stream.player.tuning}",
         )
         return stream
     }
