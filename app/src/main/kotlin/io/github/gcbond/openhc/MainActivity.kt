@@ -612,7 +612,9 @@ private lateinit var projectionPausedCard: LinearLayout
         settingsLayout.addView(btSave)
         settingsScroll.addView(settingsLayout)
         flipper.addView(settingsScroll, 2)
-        flipper.addView(AudioChannelScreen.build(this, wide, { it }) { showScreen(Screen.SETTINGS) }, 4)
+        // 声道测试页要放在诊断页（下标 3）后面 = 下标 4：诊断页加进去之前 flipper 只有 3 个子页，
+        // 这时候按下标 4 插会 IndexOutOfBoundsException（0.2.36 开机即崩就是这个，页面建好统一在下面加）。
+        val audioChannelRoot = AudioChannelScreen.build(this, wide, { it }) { showScreen(Screen.SETTINGS) }
 
         // DIAGNOSTICS screen：顶上一行是标题和三个按钮（固定不动），报告在下面的滚动区里——报告再长，按钮也不会被顶出屏幕。
         val diagRoot = LinearLayout(this).apply {
@@ -789,6 +791,7 @@ private lateinit var projectionPausedCard: LinearLayout
         diagScroll.addView(diagTextView)
         diagRoot.addView(diagScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         flipper.addView(diagRoot, 3)
+        flipper.addView(audioChannelRoot, 4)
 
         // 四个页面都建好了：给所有按钮加按压反馈和最小点击尺寸（见 Touch）。
         Touch.decorate(flipper)
