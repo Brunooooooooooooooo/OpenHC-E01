@@ -3,8 +3,8 @@
  * 的 instrument/fly/ClusterFlyController.kt，只换了包名、按 OpenHC 的需要有改动。设计见 docs/CLUSTER-FLY-PORT-PLAN.md。
  *
  * 改动：不依赖安卓（时钟 [clock] 和延时 [postDelayed] 必须由宿主给，投屏界面用主线程 Handler）；
- * 「出流就预置导航状态」（[preArmOnStream]）默认保留给测试，OpenHC 传 false：预置会往仪表小区域推一组占位的导航数据，
- * 车主没用飞屏时仪表也一直亮着导航卡片，所以 OpenHC 只在手势之后才发。
+ * 「出流就预置导航状态」（[preArmOnStream]）DiPlay 默认开；OpenHC 默认关（预置会往仪表小区域推一组占位的导航数据，
+ * 车主没用飞屏时仪表也一直亮着导航卡片），诊断页可以用 [setPreArmOnStream] 在投屏中打开做对照（DiPlay 的主路径就是预置）。
  */
 package io.github.gcbond.openhc.core.instrument
 
@@ -52,8 +52,8 @@ class ClusterFlyController(
         val proof = if (command == FlyCommand.FLY_LEFT) PageProof.OPENED else PageProof.CLOSED
         report(PageWitness(proof))
     },
-    /** DiPlay's "pre-arm": navigation flag, 1900 and 1887 go out as soon as the stream starts. */
-    private val preArmOnStream: Boolean = true,
+    /** DiPlay's "pre-arm": navigation flag, 1900 and 1887 go out as soon as the stream starts. See [setPreArmOnStream]. */
+    preArmOnStream: Boolean = true,
     /**
      * OpenHC: the picture goes onto the cluster *before* the page flips. 2026-12-04 on the car the page
      * flipped, the window came up and the first frame was drawn, and the cluster still showed the factory
@@ -75,6 +75,9 @@ class ClusterFlyController(
 
     /** The one lock. Taken by gestures, safety broadcasts and the mirror's callbacks. */
     private val lock = Any()
+
+    /** Whether the navigation state is pre-armed when a stream starts; switched at runtime by [setPreArmOnStream]. */
+    private var preArmOnStream = preArmOnStream
 
     /** Before any command has been sent. Not `0`: uptime can legitimately start there. */
     private var lastCommandAt = NO_TIME
@@ -297,6 +300,39 @@ class ClusterFlyController(
             if (!preArmOnStream) return
             preArmEnabled = true
             schedulePreArmIfIdle()
+        }
+    }
+
+    /**
+     * OpenHC: switches "pre-arm on stream" while a projection is running.
+     *
+     * 2026-12-04 on the car: page flipped, window up, first frame drawn — and the cluster still showed the
+     * factory UI, the same as every version before. Every command of ours is byte-identical to DiPlay's; the
+     * one difference left is that DiPlay pre-arms (navigation flag, 1900, 1899 and 1887 go out when the stream
+     * starts, long before the swipe) and OpenHC sends all of it within one second of the swipe. This lets
+     * the owner compare both in one sitting. On: the state goes out at once. Off: it is taken back if the
+     * page is not showing.
+     */
+    fun setPreArmOnStream(enabled: Boolean) {
+        synchronized(lock) {
+            if (preArmOnStream == enabled) return
+            preArmOnStream = enabled
+            if (enabled) {
+                log("fly.prearm on")
+                preArmEnabled = true
+                schedulePreArmIfIdle()
+            } else {
+                log("fly.prearm off")
+                preArmEnabled = false
+                if (session.currentPhase == FlyPhase.IDLE && preArmed) {
+                    val hadFront = preArmedFrontOk
+                    preArmed = false
+                    preArmedFrontOk = false
+                    preArm1900 = FlyChainLog.SKIP
+                    preArm1887 = FlyChainLog.SKIP
+                    disarmPreArmLocked(clock(), hadFront)
+                }
+            }
         }
     }
 

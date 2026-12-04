@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">E01Link</string>
-    <string name="home_tagline">吉利 ICON 2020（Geely ICON）E01 车机 HiCar 接收端。亿咖通 ECARX、GKUI 19、FS11、MT6735、Android 5.1 / API 22。</string>
+    <string name="home_tagline">Geely ICON 2020 · E01 车机 · HiCar 接收端</string>
     <string name="home_version">版本 %1$s</string>
 
     <!-- 操作 -->

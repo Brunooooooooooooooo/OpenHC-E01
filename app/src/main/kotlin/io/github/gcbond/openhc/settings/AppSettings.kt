@@ -65,6 +65,14 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean(KEY_CLUSTER_MEDIA, true)
         set(value) = prefs.edit { putBoolean(KEY_CLUSTER_MEDIA, value) }
 
+    /**
+     * 「飞屏预置」（诊断页）：投屏一开始就把仪表置成「导航状态」（导航标志、1900、1899、1887），滑动时直接翻页。
+     * 这是 DiPlay 的做法；OpenHC 默认关，因为没用飞屏时仪表也会亮着一张导航卡片。2026-12-04 起作为实车对照的开关。
+     */
+    var flyPreArm: Boolean
+        get() = prefs.getBoolean(KEY_FLY_PRE_ARM, false)
+        set(value) = prefs.edit { putBoolean(KEY_FLY_PRE_ARM, value) }
+
     private companion object {
         const val FILE = "openhc-settings"
         const val KEY_FPS = "fps"
@@ -75,5 +83,6 @@ class AppSettings(context: Context) {
         const val KEY_FULL_SCREEN = "full_screen"
         const val KEY_CLUSTER_FLY = "cluster_fly"
         const val KEY_CLUSTER_MEDIA = "cluster_media"
+        const val KEY_FLY_PRE_ARM = "fly_pre_arm"
     }
 }

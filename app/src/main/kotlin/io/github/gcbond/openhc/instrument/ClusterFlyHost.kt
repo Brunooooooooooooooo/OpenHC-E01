@@ -355,6 +355,25 @@ private val RESEND_DELAY_MILLIS = 800L
         dismissTestCard()
     }
 
+    /** 诊断页「飞屏预置」现在开没开（存设置的，下次投屏沿用）。 */
+    fun preArm(): Boolean = settings.flyPreArm
+
+    /**
+     * 诊断页切「飞屏预置」：存下（下次投屏沿用）；正在投屏就当场生效——打开时马上把导航状态发出去，
+     * 关掉时（没在飞屏）把它收回。副作用同 DiPlay：仪表会亮着一张导航卡片。
+     */
+    fun setPreArm(enabled: Boolean) {
+        settings.flyPreArm = enabled
+        Log.i(TAG, "诊断页：飞屏预置${if (enabled) "开" else "关"}（DiPlay 的做法：投屏一开始就把仪表置成导航状态，滑动时直接翻页）")
+        val c = controller
+        if (c == null) {
+            toast(if (enabled) "已开：下次连接投屏时生效" else "已关：下次连接投屏时生效")
+        } else {
+            c.setPreArmOnStream(enabled)
+            toast(if (enabled) "已开：仪表应该会出现导航卡片；现在三指左滑试试" else "已关")
+        }
+    }
+
     /** 给诊断页和导出文件：预检四样在不在、现在什么状态。任意线程（只读）。 */
     fun describe(): String {
         val sb = StringBuilder()
@@ -408,8 +427,10 @@ private val RESEND_DELAY_MILLIS = 800L
             val sentAt = pageSentAtWallMs
             FlyTraceCapture.captureAfter(which, sentAt) { witness -> mainHandler.post { report(witness) } }
         },
-        // 不照 DiPlay「出流就预置导航状态」：那会让仪表小区域一直亮着一张占位的导航卡片。
-        preArmOnStream = false,
+        // 「出流就预置导航状态」默认不照 DiPlay 开：会让仪表小区域一直亮着一张占位的导航卡片。诊断页「飞屏预置」可以打开
+        // （settings.flyPreArm）：2026-12-04 实车翻页、窗口、第一帧都成了仪表还是原车界面，而我们的指令和 DiPlay 逐字节相同，
+        // 剩下的差别只有 DiPlay 是预置的——滑动时直接翻页。
+        preArmOnStream = settings.flyPreArm,
         // 2026-12-04 实车：翻页、窗口、第一帧都成了，仪表上还是原车界面。原车导航是先往仪表那块屏上画、再被翻过去的，
         // 所以改成同样的顺序：1887 一发就把窗口挂到仪表屏上，等第一帧出来再发翻页广播（等不到也就照常翻）。
         holdPageForPicture = true,

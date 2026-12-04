@@ -19,7 +19,7 @@ class ClusterFlyHoldPageTest {
     private val lines = mutableListOf<String>()
     private val order = mutableListOf<String>()
 
-    private fun controller() = ClusterFlyController(
+    private fun controller(preArmOnStream: Boolean = true) = ClusterFlyController(
         commands = { sent.add(it) },
         showWarning = { order.add("warning $it") },
         log = { lines.add(it) },
@@ -28,6 +28,7 @@ class ClusterFlyHoldPageTest {
         onLayerOpened = { order.add("opened") },
         holdPageForPicture = true,
         onFrontSent = { order.add("front") },
+        preArmOnStream = preArmOnStream,
     )
 
     /** Gesture at 1000: navigation and mode go out now, the front message is due at 2000. */
@@ -178,5 +179,62 @@ class ClusterFlyHoldPageTest {
         scheduled.toList().forEach { it.second() }
         assertEquals(1, sent.count { it == FlyCommand.FLY_LEFT })
         assertEquals(FlyPhase.PUSHING, controller.phase)
+    }
+
+    @Test
+    fun preArmSwitchedOnDuringAProjectionSendsTheStateAndTheSwipeFlipsWithThePicture() {
+        // OpenHC starts without pre-arm: nothing goes to the cluster until a swipe.
+        val controller = controller(preArmOnStream = false)
+        controller.onCarPlayStarted()
+        assertTrue(sent.isEmpty())
+        assertTrue(scheduled.isEmpty())
+
+        // The diagnostics page turns it on mid-projection (DiPlay's path): the navigation flag and mode go out
+        // at once, the front message follows after the MCU gap.
+        controller.setPreArmOnStream(true)
+        assertEquals(listOf(FlyCommand.NAV_ON, FlyCommand.NAV_MODE_ON), sent)
+        assertTrue(lines.contains("fly.prearm on"))
+        assertEquals(1, scheduled.size)
+        now = 1_000L + ClusterFlySequencer.MCU_GAP_MILLIS
+        scheduled.removeAt(0).second()
+        assertEquals(FlyCommand.NAV_FRONT, sent.last())
+        // The pre-arm's front message does not put the window up: nothing is being shown yet.
+        assertFalse(order.contains("front"))
+
+        // The swipe needs no further command: the window is asked for at once (the page is held for the
+        // picture), which is when the host hears "front".
+        now += ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS
+        controller.onGesture(Decision.FLY_LEFT)
+        assertTrue(order.contains("front"))
+        assertFalse(sent.contains(FlyCommand.FLY_LEFT))
+        assertEquals(FlyCommand.NAV_FRONT, sent.last())
+
+        now += 300L
+        controller.onPicturePrepared()
+        assertEquals(FlyCommand.FLY_LEFT, sent.last())
+        assertTrue(lines.contains("fly.page prepared"))
+        assertEquals("opened", order.last())
+        assertEquals(FlyPhase.WAITING_FOR_VIDEO, controller.phase)
+    }
+
+    @Test
+    fun preArmSwitchedOffWhileIdleTakesTheStateBack() {
+        val controller = controller(preArmOnStream = false)
+        controller.onCarPlayStarted()
+        controller.setPreArmOnStream(true)
+        now = 1_000L + ClusterFlySequencer.MCU_GAP_MILLIS
+        scheduled.removeAt(0).second()
+        assertEquals(FlyCommand.NAV_FRONT, sent.last())
+
+        // Off again with no page showing: mode, flag and front message are withdrawn, in that order.
+        now += ClusterFlyGate.MIN_COMMAND_INTERVAL_MILLIS
+        controller.setPreArmOnStream(false)
+        assertEquals(listOf(FlyCommand.NAV_MODE_OFF, FlyCommand.NAV_OFF), sent.takeLast(2))
+        assertTrue(lines.contains("fly.prearm off"))
+        now += ClusterFlySequencer.MCU_GAP_MILLIS
+        scheduled.removeAt(0).second()
+        assertEquals(FlyCommand.NAV_BACK, sent.last())
+        assertEquals(FlyPhase.IDLE, controller.phase)
+        assertEquals(1, sent.count { it == FlyCommand.NAV_BACK })
     }
 }
