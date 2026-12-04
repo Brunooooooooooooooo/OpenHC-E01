@@ -470,8 +470,8 @@ class WirelessController(
     /** 向手机要音频元数据授权（同有线），诊断页手动再要时用。 */
     fun requestAudioMetadata() {
         val current = attempt ?: return
-        current.runner.submit { current.bridge.requestAudioMetadata() }
-        Log.i(TAG, "[${current.id}] 已向手机请求音频元数据授权（514）")
+        current.runner.submit { current.bridge.requestAudioMetadata(modelId()) }
+        Log.i(TAG, "[${current.id}] 已向手机请求音频元数据授权（514，RequestCaller=${modelId()}）")
     }
 
     /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复，同有线）。 */
@@ -831,6 +831,28 @@ class WirelessController(
         if (!E01BtBridge.isReady(app)) {
             Log.i(TAG, "车机侧蓝牙组件还没就绪（${E01BtBridge.status(app) ?: "还没发起"}），登记监听前会先等它")
         }
+        if (!e01BtMode()) {
+            startBtFromUserNow()
+            return
+        }
+        // 车机蓝牙关着 = 手机搜不到这台车，监听开了也白开（2026-12-04 实车：启动时车机蓝牙关着，守护进程一直报
+        // bluetooth_deactive，三次监听都没人来连）。先确认、关着就试着打开；要发 binder / root 命令，放后台。
+        Thread({
+            val before = E01BluetoothPower.on()
+            val after = if (before == false) E01BluetoothPower.ensureOn(5_000L) else before
+            val text = E01BluetoothPower.stateText()
+            Log.i(
+                TAG,
+                "用户开始：车机蓝牙 $text" + (if (before == false && after != true) "；没打开，监听照开，但手机多半搜不到这台车" else ""),
+            )
+            handler.post {
+                if (attempt == null) startBtFromUserNow()
+            }
+        }, "OpenHC-E01BtOn").start()
+    }
+
+    private fun startBtFromUserNow() {
+        btPhones = runCatching { E01BtPhones.snapshot() }.getOrDefault(emptyList())
         val target = btTarget(allowKnown = false)
         Log.i(
             TAG,
@@ -839,6 +861,10 @@ class WirelessController(
         )
         begin(Kind.MANUAL, dial = target, userInitiated = true)
     }
+
+    /** 当前车型编号（8 位十六进制）：514 的 `RequestCaller`。读不到身份文件为 null。 */
+    private fun modelId(): String? =
+        (IdentityLoader.load(app) as? IdentityLoader.Result.Loaded)?.assets?.host?.fullModel
 
     /**
      * E01：现在该拨哪台手机。连着车机蓝牙的手机里优先「用无线连成功过的」，其次是唯一连着的那台；
@@ -1433,8 +1459,8 @@ class WirelessController(
                 // 同有线：投屏一开始就向手机要一次音频元数据授权（仪表音乐卡片的数据源）。
                 if (!current.mediaRequested) {
                     current.mediaRequested = true
-                    current.runner.submit { current.bridge.requestAudioMetadata() }
-                    Log.i(TAG, "[${current.id}] 投屏开始，向手机请求音频元数据授权（514 RequestAAData=7）；手机可能弹授权确认")
+                    current.runner.submit { current.bridge.requestAudioMetadata(modelId()) }
+                    Log.i(TAG, "[${current.id}] 投屏开始，向手机请求音频元数据授权（514 RequestAAData=7，RequestCaller=${modelId()}）；手机可能弹授权确认")
                 }
             }
             is SessionEvent.VideoNegotiated -> {

@@ -466,10 +466,10 @@ class WirelessReceiverSession internal constructor(
     }
 
     /** 请求音频元数据授权（同 [ReceiverSession.requestAudioMetadata]）；WiFi 阶段之前返回空列表。 */
-    fun requestAudioMetadata(): List<WirelessOutput> {
+    fun requestAudioMetadata(caller: String? = null): List<WirelessOutput> {
         if (ended) return emptyList()
         val w = wired ?: return emptyList()
-        return w.requestAudioMetadata().map { WirelessOutput.Common(it) }
+        return w.requestAudioMetadata(caller).map { WirelessOutput.Common(it) }
     }
 
     /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复，同 [ReceiverSession.setDisplayServiceStatus]）；WiFi 阶段之前返回空列表。 */

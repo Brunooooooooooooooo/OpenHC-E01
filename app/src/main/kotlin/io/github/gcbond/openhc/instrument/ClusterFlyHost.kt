@@ -29,6 +29,7 @@ import io.github.gcbond.openhc.platform.log.Log
 import io.github.gcbond.openhc.platform.media.ClusterMirror
 import io.github.gcbond.openhc.platform.media.DisplayRefreshRate
 import io.github.gcbond.openhc.platform.media.VideoDecoder
+import io.github.gcbond.openhc.platform.wifi.E01RootShell
 import io.github.gcbond.openhc.settings.AppSettings
 
 /**
@@ -544,6 +545,43 @@ private val RESEND_DELAY_MILLIS = 800L
         c.show = FlyChainLog.TRUE
         Log.i(TAG, "fly.display show ok id=${chosen.id}")
         this.presentation = presentation
+        dumpDone = false
+    }
+
+    /** 抓第二屏状态用的几条 root 命令（每条连包装不超过 220 字节；车机没有 head/tail，只用 grep 过滤）。 */
+    private val clusterDumpCommands = listOf(
+        "dumpsys display | grep -E \"mDisplayId=|DisplayDeviceInfo|mHasContent|mBaseDisplayInfo\"",
+        "dumpsys window windows | grep -E \"^  Window #|ty=|mDisplayId=|isOnScreen=|mViewVisibility=\"",
+        "dumpsys SurfaceFlinger | grep -E \"^\\+ Layer|layerStack=1|Display\"",
+        "getprop | grep -iE \"hdmi|display|cluster|lcd|dim\"",
+    )
+
+    /** 这次飞屏抓过系统里第二屏的状态没有（每次挂图抓一次）。 */
+    private var dumpDone = true
+
+    /**
+     * 仪表第一帧画上去 1.5 秒后抓一次系统里第二屏的真实状态：显示屏清单、在屏的窗口（谁在上面、什么类型）、
+     * 合成器里第二块屏上的图层、相关系统属性。2026-12-04 实车：安卓这边每一步都成了（1900/1887 回 true、Extraservice 翻页、
+     * 窗口显示、第一帧画出），仪表上就是没画面——光靠应用日志分不清是「仪表没切到这一层」还是「我们的图层被别人的盖住 / 没进
+     * 合成器」。root 通道一条命令最多 220 字节、回显有限，所以只能抓过滤后的短输出。
+     */
+    private fun dumpClusterState() {
+        if (dumpDone) return
+        dumpDone = true
+        Thread({
+            try {
+                Thread.sleep(1_500L)
+                for (cmd in clusterDumpCommands) {
+                    val (rc, out) = E01RootShell.execute(cmd)
+                    val lines = out.lines().map { it.trimEnd() }.filter { it.isNotBlank() }
+                    Log.i(TAG, "fly.dump rc=$rc ${lines.size} 行：$cmd")
+                    for (line in lines.take(60)) Log.i(TAG, "fly.dump | ${line.take(220)}")
+                    if (lines.size > 60) Log.i(TAG, "fly.dump | …还有 ${lines.size - 60} 行没抄")
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "fly.dump 出错：${e.javaClass.simpleName}")
+            }
+        }, "OpenHC-FlyDump").start()
     }
 
     /** 仪表窗口的 Surface 来了 / 没了（界面线程）。 */
@@ -595,6 +633,7 @@ private val RESEND_DELAY_MILLIS = 800L
                 chain?.frame = FlyChainLog.TRUE
                 emitPicture(chain, FlyChainLog.FRAME, null)
                 controller?.onMirrorReady()
+                dumpClusterState()
             }
         }
 

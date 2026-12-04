@@ -213,8 +213,14 @@ class ConnectionController(context: Context) {
     /** 向手机要音频元数据（仪表音乐卡片的数据源，手机第一次会弹授权）；投屏开始后已经自动要过一次，这里是诊断页手动再要。 */
     fun requestAudioMetadata() {
         val current = attempt ?: return
-        current.runner.submit { current.session.requestAudioMetadata() }
-        Log.i(TAG, "[${current.id}] 已向手机请求音频元数据授权（514）")
+        requestMetadata(current, "诊断页")
+    }
+
+    /** 向手机请求音频元数据授权（514）：带上 `RequestCaller`（车型编号）。 */
+    private fun requestMetadata(current: Attempt, why: String) {
+        val caller = current.identity.host.fullModel
+        current.runner.submit { current.session.requestAudioMetadata(caller) }
+        Log.i(TAG, "[${current.id}] $why，向手机请求音频元数据授权（514 RequestAAData=7，RequestCaller=$caller）；手机可能弹授权确认")
     }
 
     /**
@@ -449,6 +455,12 @@ class ConnectionController(context: Context) {
         /** 这次连接里自动救口已经做过（一次连接最多一次）。 */
         var kickTried = false
 
+        /** 等手机时这次连接自动救口做了几回（可以反复救；第二回起加「重新探测集线器」）。 */
+        var waitKicks = 0
+
+        /** 手机推过曲目（515）了：之后不用再补发 514。 */
+        var metadataReceived = false
+
         /** 自动救口正在后台做（断电再上电、救口要几秒）。 */
         @Volatile
         var kickRunning = false
@@ -548,16 +560,26 @@ class ConnectionController(context: Context) {
             is SessionEvent.VideoStarted -> {
                 // 投屏起来了：自动救口的次数清零（下次插线又是满额 3 次）。
                 E01UsbRecovery.noteProjectionStarted()
+                autoReplugs = 0
                 if (!current.mediaRequested) {
                     current.mediaRequested = true
-                    current.runner.submit { current.session.requestAudioMetadata() }
-                    Log.i(TAG, "[${current.id}] 投屏开始，向手机请求音频元数据授权（514 RequestAAData=7）；手机可能弹授权确认")
+                    requestMetadata(current, "投屏开始")
+                    // 手机回了授权却不推曲目（2026-12-04 实车：MEDIA=true，放歌 4 分钟一条 515 都没有）：隔 2 秒、5 秒各补发一次，
+                    // 和 OpenHC-4.4 一样；已经在推就不补。
+                    for (delay in METADATA_RETRY_DELAYS_MS) {
+                        handler.postDelayed({
+                            if (attempt === current && !current.finished && !current.metadataReceived) requestMetadata(current, "手机回了授权却没推曲目，补发")
+                        }, delay)
+                    }
                     // 投屏中定时把诊断报告传到 OSS（准实时，不用 U 盘）。
                     io.github.gcbond.openhc.diagnostics.OssUpload.onProjectionStarted(app)
                 }
             }
             // 曲目信息 → 仪表音乐卡片（设置里关着就只记日志）。
-            is SessionEvent.MediaInfoChanged -> io.github.gcbond.openhc.instrument.ClusterMediaFeed.onMediaInfo(event.info, "有线 #${current.id}")
+            is SessionEvent.MediaInfoChanged -> {
+                current.metadataReceived = true
+                io.github.gcbond.openhc.instrument.ClusterMediaFeed.onMediaInfo(event.info, "有线 #${current.id}")
+            }
             is SessionEvent.Ended -> {
                 if (current.tearingDown) maybeFinish(current) else teardown(current)
                 if (current.mediaRequested) {
@@ -693,7 +715,9 @@ class ConnectionController(context: Context) {
                     current.portWatchRunning = false
                     return
                 }
-                if (current.kickTried || current.kickRunning || !E01UsbRecovery.canAutoKick()) {
+                // 等手机那一路每次连接可以反复救（2026-12-04 实车：只救一回、没认出就再不管，车主得手动按「恢复 USB 口」）；
+                // 等切换那一路照旧只救一回（救完重开一次连接）。
+                if (current.kickRunning || !E01UsbRecovery.canAutoKick() || (current.waitingForSwitch && current.kickTried)) {
                     handler.postDelayed(this, PORT_WATCH_MS)
                     return
                 }
@@ -746,12 +770,14 @@ class ConnectionController(context: Context) {
      * 救完：等切换的那次连接收尾重开（新连接给重新枚举出来的手机再发 carInfo）；等手机的那次不动，有线会话自己接上。
      */
     private fun kickPort(current: Attempt, why: String) {
-        if (current.kickTried) return
-        current.kickTried = true
+        if (current.kickRunning) return
+        val forSwitch = current.waitingForSwitch
+        if (forSwitch) current.kickTried = true else current.waitKicks++
+        // 等手机时第二回起升级：光断电再上电不够（过流后集线器锁着口），加上重新探测集线器、探完再断电上电。
+        val escalate = !forSwitch && current.waitKicks >= 2
         current.kickRunning = true
         current.cutRounds = 0
-        val forSwitch = current.waitingForSwitch
-        Log.i(TAG, "自动救口：$why${if (forSwitch) "；救完重开一次连接" else ""}")
+        Log.i(TAG, "自动救口（这次连接第 ${current.waitKicks} 回）：$why${if (forSwitch) "；救完重开一次连接" else ""}${if (escalate) "；上一回没认出，这次加「重新探测集线器」" else ""}")
         thread(name = "OpenHC-UsbKick-${current.id}", isDaemon = true) {
             try {
                 for (line in E01UsbHub.status(app, listOf(E01UsbHub.DATA_PORT))) Log.i(TAG, "  救口前 ${line.describe().trim()}")
@@ -759,7 +785,7 @@ class ConnectionController(context: Context) {
                 Log.w(TAG, "  救口前读集线器口状态出错：${e.javaClass.simpleName}")
             }
             val outcome = try {
-                E01UsbRecovery.autoKick(app, why) { phonePresent() }
+                E01UsbRecovery.autoKick(app, why, { phonePresent() }, escalate = escalate)
             } catch (e: RuntimeException) {
                 Log.w(TAG, "自动救口出错：${e.javaClass.simpleName}：${e.message}")
                 null
@@ -768,6 +794,13 @@ class ConnectionController(context: Context) {
             handler.post {
                 current.kickRunning = false
                 if (outcome != null && forSwitch) finishStalled(current)
+                // 等手机的那路没认出：接着盯（供电断着、口上没设备满 6 秒再救一回），直到认出或次数用完。
+                if (attempt === current && !current.finished && !current.tearingDown && current.waitingForPhone &&
+                    E01UsbRecovery.canAutoKick()
+                ) {
+                    current.portWatchRunning = false
+                    watchPortWhileWaiting(current)
+                }
             }
         }
     }
@@ -857,6 +890,7 @@ class ConnectionController(context: Context) {
             },
         )
         if (replugPending) gate.arm(SystemClock.elapsedRealtime(), phonePresent())
+        if (replugPending && keepConnecting && autoReplugWanted(current, cause)) autoReplug(current)
         if (!keepConnecting) connectionWanted = false
         apply(ConnectionSignal.AttemptFinished(cause, replugPending, keepConnecting))
         if (!keepConnecting) {
@@ -868,6 +902,33 @@ class ConnectionController(context: Context) {
     }
 
     // ---------------------------------------------------------------- 拔线重插
+
+    /** 这次进程里替车主「拔插」了几回（USB 链路断了手机还在时）；上限 [MAX_AUTO_REPLUGS]，投屏成功清零。 */
+    private var autoReplugs = 0
+
+    /**
+     * USB 链路断了（连续读错）、手机却还挂在总线上：不用车主拔线。2026-12-04 实车第二次有线 08:02:54 就是这样断的
+     * （`usbReceiveErrors=3`，设备没掉、集线器没报断开——数据线瞬断或手机端卡了一下），原先是等车主拔插。
+     */
+    private fun autoReplugWanted(current: Attempt, cause: EndCause): Boolean {
+        val wired = cause as? EndCause.Wired ?: return false
+        return wired.reason == WiredEndReason.LINK_LOST && autoReplugs < MAX_AUTO_REPLUGS && phonePresent() && E01UsbRecovery.canAutoKick()
+    }
+
+    /** 替车主拔插：数据口断电 [AUTO_REPLUG_CUT_MS]（比拔线闸门要的 5 秒长）再上电，手机重新认出后闸门放行、自动重连。 */
+    private fun autoReplug(current: Attempt) {
+        autoReplugs++
+        Log.i(TAG, "USB 链路断了但手机还挂在总线上：替车主拔插一次（数据口断电 ${AUTO_REPLUG_CUT_MS / 1000.0} 秒再上电，第 $autoReplugs 回，上限 $MAX_AUTO_REPLUGS），手机重新认出后自动重连")
+        thread(name = "OpenHC-UsbAutoReplug-${current.id}", isDaemon = true) {
+            val outcome = try {
+                E01UsbRecovery.autoKick(app, "USB 链路断了手机还在，替车主拔插", null, cutMillis = AUTO_REPLUG_CUT_MS)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "替车主拔插出错：${e.javaClass.simpleName}：${e.message}")
+                null
+            }
+            for (line in outcome?.text?.lines()?.takeLast(6).orEmpty()) Log.i(TAG, "  $line")
+        }
+    }
 
     private fun gateOpen(): Boolean {
         val now = SystemClock.elapsedRealtime()
@@ -997,6 +1058,13 @@ class ConnectionController(context: Context) {
 
         /** 手机要连续拔下这么久，才自动开始下一次连接。 */
         private const val REPLUG_ABSENT_MS = 5_000L
+
+        /** 替车主拔插（USB 链路断了手机还在）：断电比闸门要的 5 秒长一点，上回数上限。 */
+        private const val AUTO_REPLUG_CUT_MS = REPLUG_ABSENT_MS + 1_500L
+        private const val MAX_AUTO_REPLUGS = 1
+
+        /** 514 的补发节奏：手机回了授权却没推曲目时隔 2 秒、5 秒各补一次。 */
+        private val METADATA_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L)
         private const val GATE_POLL_MS = 500L
         private const val WATCH_SLICE_MS = 60_000L
 

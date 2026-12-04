@@ -309,8 +309,8 @@ class DmsdpSession(
     }
 
     /** 向手机请求音频元数据授权（车辆数据 514），仪表音乐卡片的数据源；见 [CarData]。 */
-    fun requestAudioMetadata(): List<DmsdpOutput> =
-        sendCarData(CarData.TYPE_AA_DATA_REQUEST, CarData.requestAudioMetadata())
+    fun requestAudioMetadata(caller: String? = null): List<DmsdpOutput> =
+        sendCarData(CarData.TYPE_AA_DATA_REQUEST, CarData.requestAudioMetadata(caller = caller))
 
     /**
      * 车机 → 手机的「显示服务状态」（设备模块命令 103，和手机发来的是同一种记录）。

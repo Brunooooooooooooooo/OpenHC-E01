@@ -11,6 +11,8 @@ class CarDataTest {
     fun requestIsTheDocumentedJson() {
         assertEquals("{\"RequestAAData\":7}", String(CarData.requestAudioMetadata(), Charsets.UTF_8))
         assertEquals("{\"RequestAAData\":1}", String(CarData.requestAudioMetadata(1), Charsets.UTF_8))
+        assertEquals("{\"RequestAAData\":7,\"RequestCaller\":\"ABCDEF01\"}", String(CarData.requestAudioMetadata(caller = "ABCDEF01"), Charsets.UTF_8))
+        assertEquals("{\"RequestAAData\":7}", String(CarData.requestAudioMetadata(caller = " "), Charsets.UTF_8))
         assertEquals(514, CarData.TYPE_AA_DATA_REQUEST)
         assertEquals(515, CarData.TYPE_AUDIO_METADATA)
         assertEquals(517, CarData.TYPE_NAVIGATION_METADATA)

@@ -67,13 +67,24 @@ object E01UsbRecovery {
 
     /**
      * 连接调度用的自动救口（2026-12-02 实车定的）：手机在「等它切成 USB 网卡」时从总线上消失，或者等手机时口的供电被车机的
-     * 过电保护断着，不用车主去诊断页按「恢复 USB 口」——只动数据口，断电再上电 → 救口，不做重新探测集线器。
+     * 过电保护断着，不用车主去诊断页按「恢复 USB 口」——只动数据口，断电再上电 → 救口。
      * [guard] 回 true 表示手机已经出现（不管什么状态）：之后不再动口，免得复位端口切在手机切换中间。
+     *
+     * [escalate]：断电再上电已经试过一回还没认出时，加做「让内核重新探测集线器」，探完再断电上电一次。2026-12-04 实车：
+     * 过流后断电再上电三回（两回自动、一回手动）集线器都报「没连接」，车主手动做到「重新探测集线器」之后的那次断电上电
+     * 才认出手机。自动救口原先永远不做这一步，所以要车主动手。
+     * [cutMillis]：断电多久再上电；要当「拔插」用（拔线闸门要手机消失 5 秒以上）时传 6 秒以上。
      */
-    fun autoKick(context: Context, why: String, guard: (() -> Boolean)? = null): Outcome {
+    fun autoKick(
+        context: Context,
+        why: String,
+        guard: (() -> Boolean)? = null,
+        escalate: Boolean = false,
+        cutMillis: Long = E01UsbProtect.CUT_MILLIS,
+    ): Outcome {
         autoKicks++
-        Log.w(TAG, "自动救口（第 $autoKicks 次，上限 $MAX_AUTO_KICKS）：$why")
-        val outcome = recover(context, allowReprobe = false, guard = guard)
+        Log.w(TAG, "自动救口（第 $autoKicks 次，上限 $MAX_AUTO_KICKS）：" + (if (escalate) "断电再上电不够，这次加「重新探测集线器」、探完再断电上电一次——" else "") + why)
+        val outcome = recover(context, allowReprobe = escalate, guard = guard, cutMillis = cutMillis, recycleAfterReprobe = escalate)
         val verdict = when {
             outcome.plugged.any { it.startsWith("手机") } -> "已自动断电再上电（$why）：手机重新出现了"
             outcome.recovered -> "已自动断电再上电（$why）：认出 ${outcome.plugged.joinToString(" | ")}"
@@ -100,12 +111,13 @@ object E01UsbRecovery {
         cutMillis: Long = E01UsbProtect.CUT_MILLIS,
         ports: List<Int> = listOf(E01UsbHub.DATA_PORT),
         guard: (() -> Boolean)? = null,
+        recycleAfterReprobe: Boolean = false,
     ): Outcome {
         if (!inFlight.compareAndSet(false, true)) {
             return Outcome("已有一次恢复 USB 口在进行，这次不插队。", E01UsbWatch.plugged(), 0)
         }
         try {
-            return recoverLocked(context, allowReprobe, cutMillis, ports, guard)
+            return recoverLocked(context, allowReprobe, cutMillis, ports, guard, recycleAfterReprobe)
         } finally {
             inFlight.set(false)
         }
@@ -117,6 +129,7 @@ object E01UsbRecovery {
         cutMillis: Long,
         ports: List<Int>,
         guard: (() -> Boolean)?,
+        recycleAfterReprobe: Boolean,
     ): Outcome {
         val sb = StringBuilder()
         var step = 0
@@ -173,6 +186,20 @@ object E01UsbRecovery {
             val plugged3 = refresh()
             sb.appendLine("  重新探测 5 秒后车主口上认出的设备：${show(plugged3)}")
             if (plugged3.isNotEmpty()) return finish(sb, plugged3, step, "重新探测集线器后认出来了")
+            if (recycleAfterReprobe) {
+                // 3b. 探完再断电上电一次：2026-12-04 实车手动恢复就是这样认出来的（探测那一下集线器自己不出设备）。
+                if (guard?.invoke() == true) return finish(sb, listOf("手机（刚出现，不再动口）"), 3, "手机已经出现，不再动口")
+                step = 4
+                for (port in targets) {
+                    val p = E01UsbProtect.forHubPort(port) ?: continue
+                    val r = E01UsbProtect.powerCycle(p, cutMillis)
+                    sb.appendLine("  ${r.port.name}（${r.port.hubPort}）重新探测之后再断电再上电：${r.detail}")
+                }
+                val plugged4 = settle(guard)
+                val seen4 = if (plugged4.isNotEmpty()) plugged4 else refresh()
+                sb.appendLine("  上电 ${SETTLE_MILLIS / 1000} 秒后车主口上认出的设备：${show(seen4)}")
+                if (seen4.isNotEmpty()) return finish(sb, seen4, step, "重新探测集线器、再断电再上电后认出来了")
+            }
         } else {
             sb.appendLine("  还没认出（自动恢复不做「重新探测集线器」，诊断页的「恢复 USB 口」会做）。")
         }

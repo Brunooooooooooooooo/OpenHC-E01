@@ -85,8 +85,8 @@ class WirelessRunnerBridge(
     /** 把车机的音频焦点变化告诉手机，见 [WirelessReceiverSession.sendAudioFocus]；在协议线程上调用。 */
     fun sendAudioFocus(change: CarAudioFocus): List<SessionOutput> = route(session.sendAudioFocus(change))
 
-    /** 请求音频元数据授权，见 [WirelessReceiverSession.requestAudioMetadata]；在协议线程上调用。 */
-    fun requestAudioMetadata(): List<SessionOutput> = route(session.requestAudioMetadata())
+    /** 请求音频元数据授权（[caller] = 车型编号，放 514 的 `RequestCaller`），见 [WirelessReceiverSession.requestAudioMetadata]；在协议线程上调用。 */
+    fun requestAudioMetadata(caller: String? = null): List<SessionOutput> = route(session.requestAudioMetadata(caller))
 
     /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复）；在协议线程上调用。 */
     fun setDisplayServiceStatus(action: Int): List<SessionOutput> = route(session.setDisplayServiceStatus(action))

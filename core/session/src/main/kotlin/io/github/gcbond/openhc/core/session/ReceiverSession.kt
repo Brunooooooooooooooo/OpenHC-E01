@@ -442,10 +442,10 @@ class ReceiverSession internal constructor(
      * 向手机请求音频元数据授权（车辆数据 514 `{"RequestAAData":7}`）：手机同意后播放状态一变就发 515（[SessionEvent.MediaInfoChanged]），
      * 仪表音乐卡片的数据从这来。手机第一次会弹授权确认。设备会话没加密或已结束时返回空列表。
      */
-    fun requestAudioMetadata(): List<SessionOutput> {
+    fun requestAudioMetadata(caller: String? = null): List<SessionOutput> {
         if (ended) return emptyList()
         val layer = dmsdp ?: return emptyList()
-        return session { out -> handleDmsdp(call(SessionLayer.DMSDP) { layer.requestAudioMetadata() }, out) }
+        return session { out -> handleDmsdp(call(SessionLayer.DMSDP) { layer.requestAudioMetadata(caller) }, out) }
     }
 
     /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复），见 [DmsdpSession.setDisplayServiceStatus]。设备会话没加密或已结束时返回空列表。 */

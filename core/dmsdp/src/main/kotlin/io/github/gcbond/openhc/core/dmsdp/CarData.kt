@@ -35,7 +35,9 @@ object CarData {
     /** 请求位掩码：媒体 | 通话 | 导航（线上见过的值是 7，三样一起要；只要媒体时手机怎么回还没实测）。 */
     const val REQUEST_ALL = 7
 
-    fun requestAudioMetadata(mask: Int = REQUEST_ALL): ByteArray = "{\"RequestAAData\":$mask}".toByteArray(Charsets.UTF_8)
+    /** [caller]：华为文档里的 `RequestCaller`（当前车型编号，8 位十六进制）。手机按车型记授权；OpenHC-4.4 的请求带着它。 */
+    fun requestAudioMetadata(mask: Int = REQUEST_ALL, caller: String? = null): ByteArray =
+        (if (caller.isNullOrBlank()) "{\"RequestAAData\":$mask}" else "{\"RequestAAData\":$mask,\"RequestCaller\":\"$caller\"}").toByteArray(Charsets.UTF_8)
 
     private val json = Json { ignoreUnknownKeys = true }
 
