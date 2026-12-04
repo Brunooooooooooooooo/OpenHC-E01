@@ -23,6 +23,7 @@ import io.github.gcbond.openhc.connection.DeviceInfo
 import io.github.gcbond.openhc.connection.DisplayPlan
 import io.github.gcbond.openhc.connection.VideoClarity
 import io.github.gcbond.openhc.connection.withClarity
+import io.github.gcbond.openhc.identity.BrandIcon
 import io.github.gcbond.openhc.core.common.identity.HostIdentity
 import io.github.gcbond.openhc.core.hisight.AccessUnit
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
@@ -668,6 +669,7 @@ class WirelessController(
                 mediaKeyInput = MediaKeyPreferences(app).enabled,
                 timeouts = WirelessNetworkPlan.timeouts(daemonDial = 车机蓝牙组件),
                 audio = audio,
+                brandIcon = BrandIcon.load(app),
             )
         } catch (e: IllegalArgumentException) {
             return blocked(kind, WirelessNotice.StartFailed("配置不合法：${e.message}"), AutoHold.START_FAILED)
@@ -838,12 +840,12 @@ class WirelessController(
         // 车机蓝牙关着 = 手机搜不到这台车，监听开了也白开（2026-12-04 实车：启动时车机蓝牙关着，守护进程一直报
         // bluetooth_deactive，三次监听都没人来连）。先确认、关着就试着打开；要发 binder / root 命令，放后台。
         Thread({
-            val before = E01BluetoothPower.on()
-            val after = if (before == false) E01BluetoothPower.ensureOn(5_000L) else before
+            // 先问清楚：开着不动，关着才打开（问不到时它自己会先等原车蓝牙服务连上）。
+            val after = E01BluetoothPower.ensureOn(5_000L)
             val text = E01BluetoothPower.stateText()
             Log.i(
                 TAG,
-                "用户开始：车机蓝牙 $text" + (if (before == false && after != true) "；没打开，监听照开，但手机多半搜不到这台车" else ""),
+                "用户开始：车机蓝牙 $text" + (if (after == false) "；没打开，监听照开，但手机多半搜不到这台车" else ""),
             )
             handler.post {
                 if (attempt == null) startBtFromUserNow()

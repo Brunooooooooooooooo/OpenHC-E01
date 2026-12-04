@@ -103,7 +103,13 @@ object E01BluetoothPower {
      * 试着打开车机蓝牙。返回 true 表示有一条路收下了请求（不保证真开上了，要等几秒再看 [on]）。
      * 会发 binder 和 root 命令，别在主线程调。
      */
-    fun requestOn(): Boolean {
+    fun requestOn(): Boolean = askOn() == true
+
+    /**
+     * 发一次「打开」。三样结果：true = 原车蓝牙应用答应了（或它连不上、别的路收下了）；false = 原车蓝牙应用答「不」
+     * （它收下了，只是没答应——返回值的意思没有文档，照样等它一会儿）；null = 哪条路都没收下。
+     */
+    private fun askOn(): Boolean? {
         val viaVendor = try {
             E01BtPhones.requestBtEnable(true)
         } catch (_: RuntimeException) {
@@ -113,10 +119,11 @@ object E01BluetoothPower {
         }
         Log.i(TAG, "原车蓝牙应用 setBtEnable(true) → ${when (viaVendor) {
             true -> "答应了"
-            false -> "拒绝"
+            false -> "没答应（回 false）"
             null -> "没问到（服务没连上或没权限）"
         }}")
-        if (viaVendor == true) return true
+        if (viaVendor != null) return viaVendor
+        // 原车蓝牙应用这条没发出去（别的车机、服务没连上）才退到下面两条；这台车的蓝牙不走安卓自带的栈，它们多半没用。
         val viaRoot = try {
             val (rc, out) = E01RootShell.execute("svc bluetooth enable")
             Log.i(TAG, "root：svc bluetooth enable → rc=$rc${if (out.isBlank()) "" else "，回显「${out.take(60)}」"}")
@@ -134,16 +141,34 @@ object E01BluetoothPower {
         } catch (_: LinkageError) {
             false
         }
-        return viaApi
+        return if (viaApi) true else null
     }
 
-    /** 车机蓝牙关着就试着打开，最多等 [waitMillis] 看它开没开。不知道（null）时不折腾，直接返回 null。后台线程调。 */
+    /**
+     * 车机蓝牙开没开先问清楚：开着就不动它；关着才试着打开，最多等 [waitMillis] 看它开没开。
+     *
+     * 问不到（null）时先等原车蓝牙服务连上再问一次：应用刚启动时它还没连上——2026-12-04 之前每次启动都是
+     * `HFP=true A2DP=false 蓝牙=false` 就走完了，于是「关着就打开」从没发出去过。等完还不知道就不动它，返回 null。后台线程调。
+     */
     fun ensureOn(waitMillis: Long = 8_000L): Boolean? {
         cachedAt = 0L
-        val before = on()
+        var before = on()
+        if (before == null) {
+            val waited = SystemClock.elapsedRealtime()
+            E01BtPhones.awaitBtService(BIND_WAIT_MILLIS)
+            cachedAt = 0L
+            before = on()
+            if (before == null) {
+                Log.i(TAG, "车机蓝牙开没开问不到（原车蓝牙服务等了 ${SystemClock.elapsedRealtime() - waited} 毫秒；${stateText()}），不动它")
+                return null
+            }
+        }
         if (before != false) return before
         Log.i(TAG, "车机蓝牙关着（${stateText()}），试着打开")
-        if (!requestOn()) return on()
+        if (askOn() == null) {
+            Log.i(TAG, "打开车机蓝牙的请求没有一条路发出去（${stateText()}）")
+            return on()
+        }
         val deadline = SystemClock.elapsedRealtime() + waitMillis
         while (SystemClock.elapsedRealtime() < deadline) {
             cachedAt = 0L
@@ -163,4 +188,7 @@ object E01BluetoothPower {
         Log.w(TAG, "请求打开车机蓝牙后 ${waitMillis / 1000} 秒还没开（${stateText()}）")
         return on()
     }
+
+    /** 应用刚启动时等原车蓝牙服务连上，最多这么久。 */
+    private const val BIND_WAIT_MILLIS = 6_000L
 }

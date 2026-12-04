@@ -85,6 +85,9 @@ class IdentityAssets(
         require(authEnvelopeVersion.isNotBlank()) { "envelopeVersion 不能为空" }
     }
 
+    /** 同一份资产，只换车机身份（例如手机上显示的车机名按车型改过）。密钥、认证身份不变。 */
+    fun withHost(host: HostIdentity): IdentityAssets = IdentityAssets(host, nearbyKeys, authService, authEnvelopeVersion)
+
 
     companion object {
         /** 当前支持的文件格式版本。 */

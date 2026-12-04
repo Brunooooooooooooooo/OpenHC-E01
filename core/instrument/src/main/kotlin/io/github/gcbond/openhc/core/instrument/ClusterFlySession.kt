@@ -240,6 +240,16 @@ class ClusterFlySession(
         return effect(steps = steps)
     }
 
+    /**
+     * The controller is holding the opening's left step until the cluster shows its picture
+     * (see `ClusterFlyController`): the arming phase then lasts at least until [untilMillis], so no
+     * event in the meantime may turn it into the wait early. Only ever moves the time later.
+     */
+    fun deferFlyStep(untilMillis: Long) {
+        if (phase != FlyPhase.ARMING || flyStepAt == NO_TIME) return
+        if (untilMillis > flyStepAt) flyStepAt = untilMillis
+    }
+
     private fun advance(nowMillis: Long) {
         if (phase == FlyPhase.ARMING && nowMillis >= flyStepAt) {
             phase = FlyPhase.WAITING_FOR_VIDEO

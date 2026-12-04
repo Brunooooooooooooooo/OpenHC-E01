@@ -53,6 +53,12 @@ class DmsdpConfig(
     val platform: Int = 0,
     /** 认证时手机报的 HiCar 版本（没有为 null）：扬声器按手机记的传输方式时连版本一起比对，手机升级后重新试。 */
     val phoneVersion: String? = null,
+    /**
+     * 车机品牌图标的原始 PNG 字节（dataType 502）：手机每次连接都发 `{"brandIconData":"PNG"}` 来要，
+     * 车机把 PNG 二进制原样回给它（不是 JSON）。null（默认）表示没有图标，502 按未处理消息交出，手机显示默认车标。
+     * 放在一条设备记录里，所以不能超过 [DeviceRecords.MAX_SEND_DATA]。
+     */
+    val brandIcon: ByteArray? = null,
 ) {
     val bluetoothMac: String = bluetoothMac.uppercase()
 
@@ -63,6 +69,12 @@ class DmsdpConfig(
         require(Ipv4Text.isCanonical(phoneIp)) { "phoneIp 必须是 IPv4 地址" }
         require(keepAliveRetry in 1..10_000) { "keepAliveRetry 超出范围" }
         require(platform in 0..9) { "platform 超出范围" }
+        brandIcon?.let { icon ->
+            require(icon.size >= PNG_SIGNATURE.size && PNG_SIGNATURE.indices.all { icon[it] == PNG_SIGNATURE[it] }) {
+                "brandIcon 必须是 PNG"
+            }
+            require(icon.size <= DeviceRecords.MAX_SEND_DATA) { "brandIcon 超过单条设备记录上限" }
+        }
         val ids = HashSet<String>()
         display?.let { ids += DISPLAY_SERVICE_ID }
         speaker?.let { ids += SPEAKER_SERVICE_ID }
@@ -71,7 +83,7 @@ class DmsdpConfig(
     }
 
     override fun toString() = "DmsdpConfig(display=${display != null}, speaker=$speaker, mic=$mic, 其他服务 ${additionalServices.size} 个, " +
-        "文件分享=${fileShare != null})"
+        "文件分享=${fileShare != null}, 车标=${brandIcon?.let { "${it.size} 字节" } ?: "无"})"
 
     /**
      * 显示服务（服务类型 8）。尺寸会出现在两处：本机设备信息 101 的属性（屏幕 1012/1013、码流 1005/1006、
@@ -231,6 +243,9 @@ class DmsdpConfig(
          * 播报前后发分流焦点消息）；策略串 `8:4096:1` 照实测能分流的取值，改了手机就不再按这个方式分。
          */
         const val MULTI_BUS_EXTEND_INFO = "{\"MultiAudioBusCap\":\"true\",\"MultiAudioBusPolicy\":\"8:4096:1\"}"
+
+        /** PNG 文件头，用来确认 [brandIcon] 是 PNG（手机只认 PNG）。 */
+        private val PNG_SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
         private val MAC = Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
     }
 }

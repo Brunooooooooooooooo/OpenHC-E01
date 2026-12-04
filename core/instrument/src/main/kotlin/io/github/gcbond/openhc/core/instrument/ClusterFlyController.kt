@@ -54,6 +54,17 @@ class ClusterFlyController(
     },
     /** DiPlay's "pre-arm": navigation flag, 1900 and 1887 go out as soon as the stream starts. */
     private val preArmOnStream: Boolean = true,
+    /**
+     * OpenHC: the picture goes onto the cluster *before* the page flips. 2026-12-04 on the car the page
+     * flipped, the window came up and the first frame was drawn, and the cluster still showed the factory
+     * UI. The factory navigation draws its own picture on that display first and is flipped to afterwards,
+     * so the order here is turned around: when true the opening's `FLY_LEFT` is held, [onFrontSent]
+     * tells the host to put its window up right after `NAV_FRONT`, and the page is flipped once the host
+     * reports the first cluster frame with [onPicturePrepared] — or, after [PREPARE_WAIT_MILLIS], anyway,
+     * which is never worse than flipping blind.
+     */
+    private val holdPageForPicture: Boolean = false,
+    private val onFrontSent: () -> Unit = {},
 ) {
 
     private val session = ClusterFlySession(log)
@@ -97,6 +108,75 @@ class ClusterFlyController(
      * one replaces it when the cluster's surface arrives.
      */
     private var videoTimeoutGeneration = 0
+
+    /** The opening's `FLY_LEFT`, waiting for the host's first cluster frame (only with [holdPageForPicture]). */
+    private var heldPage: FlyStep? = null
+    private var heldPageGeneration = 0
+    private var pagePrepared = false
+
+    /**
+     * The host reports that its picture is on the cluster (first frame drawn), or that it will not come.
+     * A held `FLY_LEFT` goes out as soon as its gap after `NAV_FRONT` has passed; nothing is flipped
+     * earlier than the factory's one-second interval allows. Ignored when nothing is held.
+     */
+    fun onPicturePrepared() {
+        synchronized(lock) {
+            val step = heldPage ?: return
+            pagePrepared = true
+            // The due-time post (or the wait's last chance) is already queued and sends it then; only a picture
+            // that comes after both have passed is sent from here.
+            if (step.sendAtMillis <= clock()) sendHeldPageLocked(heldPageGeneration)
+        }
+    }
+
+    private fun holdPage(step: FlyStep, expected: Int) {
+        heldPage = step
+        heldPageGeneration = expected
+        pagePrepared = false
+        val wait = (step.sendAtMillis - clock()).coerceAtLeast(0L)
+        if (wait == 0L) {
+            sendHeldPageLocked(expected)
+        } else {
+            postDelayed(wait) {
+                synchronized(lock) { sendHeldPageLocked(expected) }
+            }
+        }
+    }
+
+    /**
+     * Sends the held `FLY_LEFT`. At its due time the picture is given [PREPARE_WAIT_MILLIS] more unless
+     * this already is that second call; past that the page is flipped without it and the line says so.
+     * The session's due time moves with the wait, so a right swipe in the meantime still sees the arming
+     * phase and takes everything back.
+     */
+    private fun sendHeldPageLocked(expected: Int, lastChance: Boolean = false) {
+        if (generation != expected) return
+        val step = heldPage ?: return
+        if (pagePrepared && step.sendAtMillis > clock()) {
+            // Run early: the factory's gap after the front message has not passed yet.
+            val wait = step.sendAtMillis - clock()
+            postDelayed(wait) {
+                synchronized(lock) { sendHeldPageLocked(expected, lastChance) }
+            }
+            return
+        }
+        if (!pagePrepared) {
+            if (!lastChance) {
+                log(ClusterFlyLog.pageHeld())
+                val until = clock() + PREPARE_WAIT_MILLIS
+                session.deferFlyStep(until)
+                postDelayed(PREPARE_WAIT_MILLIS) {
+                    synchronized(lock) { sendHeldPageLocked(expected, lastChance = true) }
+                }
+                return
+            }
+            log(ClusterFlyLog.pageUnprepared())
+        } else {
+            log(ClusterFlyLog.pagePrepared())
+        }
+        heldPage = null
+        sendStep(step)
+    }
 
     fun onGesture(decision: Decision, preArmed: Boolean = false) {
         synchronized(lock) {
@@ -305,7 +385,16 @@ class ClusterFlyController(
             generation++
         }
         val expected = generation
+        var frontScheduled = false
         for (step in effect.steps) {
+            if (step.command == FlyCommand.NAV_FRONT && !step.retraction) frontScheduled = true
+            if (holdPageForPicture && step.command == FlyCommand.FLY_LEFT && !step.retraction) {
+                // The window goes up as soon as the front message is on its way (a pre-armed opening has
+                // no front message of its own: the window goes up now).
+                if (!frontScheduled) onFrontSent()
+                holdPage(step, expected)
+                continue
+            }
             val delay = (step.sendAtMillis - clock()).coerceAtLeast(0L)
             if (delay == 0L) {
                 sendStep(step)
@@ -332,6 +421,8 @@ class ClusterFlyController(
         // failure, not one second from the message that takes the failure back.
         if (isMcu(step.command)) lastMcuAt = now
         if (!step.retraction) lastCommandAt = now
+        // The front message is out: the host may put its picture on the cluster (the page is still unflipped).
+        if (step.command == FlyCommand.NAV_FRONT && !step.retraction) onFrontSent()
         // The three MCU results, printed once as one line when the last one is known.
         if (!step.retraction) recordChain(step.command, ok)
         // The mode write never reached RpcService. The front and the page have no meaning without
@@ -611,5 +702,11 @@ class ClusterFlyController(
 
         /** How long the mirror has to put one frame on the cluster after the window changed. */
         const val MIRROR_WAIT_TIMEOUT_MILLIS = 5_000L
+
+        /**
+         * With the page held for the picture: how long past the page's due time the first cluster frame
+         * may take before the page is flipped without it.
+         */
+        const val PREPARE_WAIT_MILLIS = 4_000L
     }
 }

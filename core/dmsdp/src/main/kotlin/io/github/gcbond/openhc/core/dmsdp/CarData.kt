@@ -25,6 +25,9 @@ object CarData {
     /** 517：导航元数据（目的地、剩余距离、时间等），手机 → 车机，给仪表 / HUD 显示用。我们只回确认，内容进诊断原文。 */
     const val TYPE_NAVIGATION_METADATA = 517
 
+    /** 502：品牌图标。手机每次连接都发 `{"brandIconData":"PNG"}` 来要，车机把 PNG 二进制原样回过去（不是 JSON）；不回就是默认的蓝色车标。 */
+    const val TYPE_BRAND_ICON = 502
+
     /**
      * 515 / 517 的确认（车机 → 手机，同一条 type 回）：华为要求车机逐条确认，`RespCode` 100000 表示成功；
      * 不回的话手机后续不再推送（OpenHC-4.4 在 ECARX 车机上跑通的做法，2026-12-03 对照后补上）。

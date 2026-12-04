@@ -240,6 +240,11 @@ sealed class DmsdpEvent : DmsdpOutput {
         }
     }
 
+    /** 手机来要车标（dataType 502），车机把 [DmsdpConfig.brandIcon] 原样回过去了。 */
+    class BrandIconReplied(val module: Long, val size: Int) : DmsdpEvent() {
+        override fun toString() = "品牌图标已回传 module=$module $size 字节"
+    }
+
     /** 手机对 514（请求元数据授权）的回复：`{"ResponseAAData":{"MEDIA":true,"CALL":false,"NAVIGATION":true}}`。原文保留。 */
     class MetadataAuthReply(val data: ByteArray) : DmsdpEvent() {
         override fun toString() = "MetadataAuthReply(${String(data, Charsets.UTF_8).take(200)})"

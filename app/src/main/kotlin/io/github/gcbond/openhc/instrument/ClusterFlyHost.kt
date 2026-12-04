@@ -410,6 +410,10 @@ private val RESEND_DELAY_MILLIS = 800L
         },
         // 不照 DiPlay「出流就预置导航状态」：那会让仪表小区域一直亮着一张占位的导航卡片。
         preArmOnStream = false,
+        // 2026-12-04 实车：翻页、窗口、第一帧都成了，仪表上还是原车界面。原车导航是先往仪表那块屏上画、再被翻过去的，
+        // 所以改成同样的顺序：1887 一发就把窗口挂到仪表屏上，等第一帧出来再发翻页广播（等不到也就照常翻）。
+        holdPageForPicture = true,
+        onFrontSent = { attachClusterPresentation() },
     )
 
     /**
@@ -500,13 +504,25 @@ private val RESEND_DELAY_MILLIS = 800L
     // ---------------------------------------------------------------- 仪表窗口
 
     /**
-     * 三指广播发出去了，在仪表那块屏上开窗口。显示屏清单里挑非默认的那块（嘉际是 1920x720，别的尺寸就取第一块非默认的）。
+     * 把仪表窗口挂到仪表那块屏上。显示屏清单里挑非默认的那块（嘉际是 1920x720，别的尺寸就取第一块非默认的）。
+     * 现在每次飞屏会进来两次：1887 发出去之后一次（这时页还没翻），Extraservice 证明翻页之后又一次。
      */
     private fun attachClusterPresentation() {
         val fly = controller ?: return
         val glass = mirror
         if (glass == null) {
             fly.onMirrorFailed()
+            return
+        }
+        val up = presentation
+        if (up != null) {
+            // 窗口在翻页前就挂好了，页已经掀开：不用再挂。窗口早就在了，不会再报一次「Surface 来了」，
+            // 所以这里替它把那两步补上（开始等第一帧；第一帧已经出过就直接算画面通了）。
+            val frame = if (clusterFrameShown) "已经出过" else "还没出"
+            Log.i(TAG, "fly.display 窗口在翻页前就挂上了，首帧$frame")
+            fly.onMirrorStarted()
+            if (clusterFrameShown) fly.onMirrorReady()
+            dumpClusterState()
             return
         }
         val manager = activity.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -543,8 +559,9 @@ private val RESEND_DELAY_MILLIS = 800L
             return
         }
         c.show = FlyChainLog.TRUE
-        Log.i(TAG, "fly.display show ok id=${chosen.id}")
+        Log.i(TAG, "fly.display show ok id=${chosen.id}（页还没翻，等首帧出来再翻）")
         this.presentation = presentation
+        clusterFrameShown = false
         dumpDone = false
     }
 
@@ -556,11 +573,15 @@ private val RESEND_DELAY_MILLIS = 800L
         "getprop | grep -iE \"hdmi|display|cluster|lcd|dim\"",
     )
 
-    /** 这次飞屏抓过系统里第二屏的状态没有（每次挂图抓一次）。 */
+    /** 这次飞屏抓过系统里第二屏的状态没有（每次挂图抓一次，页翻过去之后才抓）。 */
     private var dumpDone = true
 
+    /** 这次挂的仪表窗口出过第一帧没有（翻页前挂窗口时，用它决定翻页之后还要不要等画面）。 */
+    @Volatile
+    private var clusterFrameShown = false
+
     /**
-     * 仪表第一帧画上去 1.5 秒后抓一次系统里第二屏的真实状态：显示屏清单、在屏的窗口（谁在上面、什么类型）、
+     * 页翻过去之后 1.5 秒抓一次系统里第二屏的真实状态：显示屏清单、在屏的窗口（谁在上面、什么类型）、
      * 合成器里第二块屏上的图层、相关系统属性。2026-12-04 实车：安卓这边每一步都成了（1900/1887 回 true、Extraservice 翻页、
      * 窗口显示、第一帧画出），仪表上就是没画面——光靠应用日志分不清是「仪表没切到这一层」还是「我们的图层被别人的盖住 / 没进
      * 合成器」。root 通道一条命令最多 220 字节、回显有限，所以只能抓过滤后的短输出。
@@ -632,8 +653,13 @@ private val RESEND_DELAY_MILLIS = 800L
             mainHandler.post {
                 chain?.frame = FlyChainLog.TRUE
                 emitPicture(chain, FlyChainLog.FRAME, null)
-                controller?.onMirrorReady()
-                dumpClusterState()
+                clusterFrameShown = true
+                val fly = controller ?: return@post
+                // 翻页前挂的窗口：第一帧出来了，告诉控制器可以翻页了。
+                fly.onPicturePrepared()
+                fly.onMirrorReady()
+                // 系统状态要等页翻过去再抓（还在准备翻页时抓到的是翻页前的样子）。
+                if (fly.phase != FlyPhase.ARMING) dumpClusterState()
             }
         }
 

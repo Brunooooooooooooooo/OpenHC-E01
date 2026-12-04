@@ -1,7 +1,10 @@
 package io.github.gcbond.openhc
 
 import android.content.Context
+import android.os.Build
+import io.github.gcbond.openhc.core.common.identity.HostIdentity
 import io.github.gcbond.openhc.core.common.identity.IdentityAssets
+import io.github.gcbond.openhc.platform.model.CarModelNames
 import io.github.gcbond.openhc.identity.IdentityJson
 import io.github.gcbond.openhc.identity.IdentityResolution
 import io.github.gcbond.openhc.identity.StoredText
@@ -22,7 +25,18 @@ object IdentityLoader {
         class Invalid(val reason: String) : Result
     }
 
-    fun load(context: Context): Result = IdentityResolution.resolve(readBundled(context))
+    /**
+     * 读安装包里的身份，再把手机上显示的车机名换成这台车的车型（认得出车型代码时）：吉利 ICON 上显示 `ICON`。
+     * 车机 ID 只由车型编号、子编号和蓝牙地址算出，改名不影响配对。
+     */
+    fun load(context: Context): Result {
+        val resolved = IdentityResolution.resolve(readBundled(context))
+        val assets = (resolved as? Result.Loaded)?.assets ?: return resolved
+        val name = CarModelNames.displayName(Build.MODEL, assets.host.deviceName)
+        return if (name == assets.host.deviceName) resolved else Result.Loaded(assets.withHost(assets.host.withName(name)))
+    }
+
+    private fun HostIdentity.withName(name: String) = HostIdentity(modelId, subModelId, brand, name)
 
     private fun readBundled(context: Context): StoredText = try {
         context.assets.open(IdentityAssets.ASSET_FILE_NAME).use { StoredText.Present(IdentityJson.decodeUtf8(IdentityJson.readLimited(it))) }

@@ -69,5 +69,14 @@ object ClusterFlyLog {
     /** A right swipe that Extra's log did not confirm. The close sequence still runs. */
     fun pageCloseMiss(): String = "fly.extra page close miss"
 
+    /** The page's due time came and the cluster has not shown our picture yet: the flip waits a little longer. */
+    fun pageHeld(): String = "fly.page held"
+
+    /** The wait for the cluster's picture is over and it never came: the page is flipped without it. */
+    fun pageUnprepared(): String = "fly.page unprepared"
+
+    /** Our picture is on the cluster (first frame) before the page flips. */
+    fun pagePrepared(): String = "fly.page prepared"
+
     fun abort(reason: String): String = "fly.abort $reason"
 }

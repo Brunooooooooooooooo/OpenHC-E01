@@ -1,0 +1,7 @@
+车标 assets/brands/geely.png
+===========================
+
+来源：OpenHC-4.4（https://github.com/ma452191078/OpenHC-4.4）的 app/src/main/assets/brands/geely.png，
+许可 GPL-3.0（与本项目的许可相同）。原图未改动。
+
+说明：图案是吉利汽车的商标，商标权归其权利人所有；这里只用来在 HiCar 界面上标识车机所属品牌。

@@ -602,6 +602,16 @@ class DmsdpSession(
                 sendRecord(record.module, CarData.TYPE_NAVIGATION_METADATA, CarData.NAVIGATION_METADATA_ACK, out)
                 out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
             }
+            // 品牌图标（502）：手机发 {"brandIconData":"PNG"} 来要图标，车机把 PNG 二进制原样回过去（不是 JSON）。
+            record.type == CarData.TYPE_BRAND_ICON -> {
+                val icon = config.brandIcon
+                if (icon != null) {
+                    sendRecord(record.module, CarData.TYPE_BRAND_ICON, icon, out)
+                    out.event(DmsdpEvent.BrandIconReplied(record.module, icon.size))
+                } else {
+                    out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+                }
+            }
             else -> out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
         }
     }
