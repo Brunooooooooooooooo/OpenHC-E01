@@ -175,6 +175,8 @@ class ClusterFlyController(
             log(ClusterFlyLog.pagePrepared())
         }
         heldPage = null
+        // Sent before the time the wait moved the due time to: the wait starts with this send.
+        session.flyStepSent(clock())
         sendStep(step)
     }
 

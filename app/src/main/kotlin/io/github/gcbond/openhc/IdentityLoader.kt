@@ -26,8 +26,9 @@ object IdentityLoader {
     }
 
     /**
-     * 读安装包里的身份，再把手机上显示的车机名换成这台车的车型（认得出车型代码时）：吉利 ICON 上显示 `ICON`。
-     * 车机 ID 只由车型编号、子编号和蓝牙地址算出，改名不影响配对。
+     * 读安装包里的身份，再把手机上显示的车机名换成这台车的车型（认得出车型代码时）：吉利 ICON 上是 `ICON`。
+     * 两处一起换：认证握手里的 `CAR_BRAND`（华为文档：显示在手机 HiCar 首页车标图标下面的一行字，安装包里原来是 `car`）
+     * 和设备信息里的 `deviceName`。车机 ID 只由车型编号、子编号和蓝牙地址算出，改名不影响配对。
      */
     fun load(context: Context): Result {
         val resolved = IdentityResolution.resolve(readBundled(context))
@@ -36,7 +37,7 @@ object IdentityLoader {
         return if (name == assets.host.deviceName) resolved else Result.Loaded(assets.withHost(assets.host.withName(name)))
     }
 
-    private fun HostIdentity.withName(name: String) = HostIdentity(modelId, subModelId, brand, name)
+    private fun HostIdentity.withName(name: String) = HostIdentity(modelId, subModelId, name, name)
 
     private fun readBundled(context: Context): StoredText = try {
         context.assets.open(IdentityAssets.ASSET_FILE_NAME).use { StoredText.Present(IdentityJson.decodeUtf8(IdentityJson.readLimited(it))) }

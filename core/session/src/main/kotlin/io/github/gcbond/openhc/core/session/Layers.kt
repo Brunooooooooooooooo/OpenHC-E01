@@ -99,6 +99,9 @@ internal interface DmsdpLayer {
     /** 向手机请求音频元数据授权（车辆数据 514），仪表音乐卡片用。 */
     fun requestAudioMetadata(caller: String? = null): List<DmsdpOutput> = emptyList()
 
+    /** 车机 → 手机发一条「车辆数据」（module 1，[type] = DataType），见 [DmsdpSession.sendCarData]。 */
+    fun sendCarData(type: Int, data: ByteArray): List<DmsdpOutput> = emptyList()
+
     /** 车机 → 手机改显示服务状态（设备命令 103；[DISPLAY_ACTION_PAUSE] 暂停、[DISPLAY_ACTION_RESUME] 恢复），见 [DmsdpSession.setDisplayServiceStatus]。 */
     fun setDisplayServiceStatus(action: Int): List<DmsdpOutput> = emptyList()
 }
@@ -164,6 +167,7 @@ internal class ProductionLayers(
                 session.sendMicAudio(data, offset, length, nowMillis)
             override fun sendAudioFocus(change: CarAudioFocus) = session.sendAudioFocus(change)
             override fun requestAudioMetadata(caller: String?) = session.requestAudioMetadata(caller)
+            override fun sendCarData(type: Int, data: ByteArray) = session.sendCarData(type, data)
             override fun setDisplayServiceStatus(action: Int) = session.setDisplayServiceStatus(action)
         }
     }

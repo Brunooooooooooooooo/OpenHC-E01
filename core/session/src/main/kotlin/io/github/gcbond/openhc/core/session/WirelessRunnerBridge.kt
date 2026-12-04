@@ -88,6 +88,9 @@ class WirelessRunnerBridge(
     /** 请求音频元数据授权（[caller] = 车型编号，放 514 的 `RequestCaller`），见 [WirelessReceiverSession.requestAudioMetadata]；在协议线程上调用。 */
     fun requestAudioMetadata(caller: String? = null): List<SessionOutput> = route(session.requestAudioMetadata(caller))
 
+    /** 车机 → 手机发一条车辆数据（502 车标等），见 [WirelessReceiverSession.sendCarData]；在协议线程上调用。 */
+    fun sendCarData(type: Int, data: ByteArray): List<SessionOutput> = route(session.sendCarData(type, data))
+
     /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复）；在协议线程上调用。 */
     fun setDisplayServiceStatus(action: Int): List<SessionOutput> = route(session.setDisplayServiceStatus(action))
 

@@ -217,6 +217,12 @@ class ConnectionController(context: Context) {
         requestMetadata(current, "诊断页")
     }
 
+    /** 诊断页：把车标再给手机发一次（车辆数据 502，投屏中才发得出去）。 */
+    fun sendBrandIcon(data: ByteArray) {
+        val current = attempt ?: return
+        current.runner.submit { current.session.sendCarData(BrandIcon.TYPE_BRAND_ICON, data) }
+    }
+
     /** 向手机请求音频元数据授权（514）：带上 `RequestCaller`（车型编号）。 */
     private fun requestMetadata(current: Attempt, why: String) {
         val caller = current.identity.host.fullModel

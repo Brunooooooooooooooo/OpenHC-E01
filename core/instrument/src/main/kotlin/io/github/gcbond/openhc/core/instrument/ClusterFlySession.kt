@@ -250,6 +250,18 @@ class ClusterFlySession(
         if (untilMillis > flyStepAt) flyStepAt = untilMillis
     }
 
+    /**
+     * The held left step went out after all, before the time [deferFlyStep] moved it to: the arming
+     * phase ends with the send, so the due time comes back to the moment it went out. 2026-12-04 on
+     * the car the page was flipped with a picture that arrived 0.9 s into the wait, and the session
+     * stayed in `ARMING` until the deferred time: the layer was open on the cluster and nothing here
+     * knew.
+     */
+    fun flyStepSent(nowMillis: Long) {
+        if (phase != FlyPhase.ARMING || flyStepAt == NO_TIME) return
+        if (nowMillis < flyStepAt) flyStepAt = nowMillis
+    }
+
     private fun advance(nowMillis: Long) {
         if (phase == FlyPhase.ARMING && nowMillis >= flyStepAt) {
             phase = FlyPhase.WAITING_FOR_VIDEO

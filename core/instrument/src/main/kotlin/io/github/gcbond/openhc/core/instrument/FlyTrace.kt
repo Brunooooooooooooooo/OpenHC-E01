@@ -122,6 +122,8 @@ object FlyTrace {
         val rc = dump.first
         val body = dump.second
         if (rc != null && rc != 0) lines.add("fly.extra logcat rc=$rc body=${body.take(160)}")
+        // 2026-12-04 实车：翻页后的三次抓取只有 miss，分不清是「Extra 没记日志」还是「root 通道超时没拿到结果」。
+        if (rc == null) lines.add("fly.extra logcat 没拿到结果（root 通道超时，或者命令没发出去）")
         select(body).forEach { line -> lines.add("fly.extra $which $line") }
         keys.forEach { (label, key) ->
             val hit = body.contains(key)

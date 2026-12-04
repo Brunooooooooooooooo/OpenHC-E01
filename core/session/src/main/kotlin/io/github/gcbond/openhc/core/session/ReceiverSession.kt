@@ -448,6 +448,13 @@ class ReceiverSession internal constructor(
         return session { out -> handleDmsdp(call(SessionLayer.DMSDP) { layer.requestAudioMetadata(caller) }, out) }
     }
 
+    /** 车机 → 手机发一条车辆数据（module 1；502 车标等），见 [DmsdpSession.sendCarData]。设备会话没加密或已结束时返回空列表。 */
+    fun sendCarData(type: Int, data: ByteArray): List<SessionOutput> {
+        if (ended) return emptyList()
+        val layer = dmsdp ?: return emptyList()
+        return session { out -> handleDmsdp(call(SessionLayer.DMSDP) { layer.sendCarData(type, data) }, out) }
+    }
+
     /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复），见 [DmsdpSession.setDisplayServiceStatus]。设备会话没加密或已结束时返回空列表。 */
     fun setDisplayServiceStatus(action: Int): List<SessionOutput> {
         if (ended) return emptyList()

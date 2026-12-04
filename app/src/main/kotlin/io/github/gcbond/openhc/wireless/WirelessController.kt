@@ -475,6 +475,12 @@ class WirelessController(
         Log.i(TAG, "[${current.id}] 已向手机请求音频元数据授权（514，RequestCaller=${modelId()}）")
     }
 
+    /** 诊断页：把车标再给手机发一次（车辆数据 502，同有线的 `ConnectionController.sendBrandIcon`）。 */
+    fun sendBrandIcon(data: ByteArray) {
+        val current = attempt ?: return
+        current.runner.submit { current.bridge.sendCarData(BrandIcon.TYPE_BRAND_ICON, data) }
+    }
+
     /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复，同有线）。 */
     fun setProjectionAction(action: Int, why: String) {
         val current = attempt ?: return

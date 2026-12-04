@@ -472,6 +472,13 @@ class WirelessReceiverSession internal constructor(
         return w.requestAudioMetadata(caller).map { WirelessOutput.Common(it) }
     }
 
+    /** 车机 → 手机发一条车辆数据（同 [ReceiverSession.sendCarData]）；WiFi 阶段之前返回空列表。 */
+    fun sendCarData(type: Int, data: ByteArray): List<WirelessOutput> {
+        if (ended) return emptyList()
+        val w = wired ?: return emptyList()
+        return w.sendCarData(type, data).map { WirelessOutput.Common(it) }
+    }
+
     /** 车机 → 手机改显示服务状态（202 暂停 / 203 恢复，同 [ReceiverSession.setDisplayServiceStatus]）；WiFi 阶段之前返回空列表。 */
     fun setDisplayServiceStatus(action: Int): List<WirelessOutput> {
         if (ended) return emptyList()

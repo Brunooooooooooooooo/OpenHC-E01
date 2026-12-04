@@ -148,4 +148,35 @@ class ClusterFlyHoldPageTest {
         scheduled.toList().forEach { it.second() }
         assertEquals(1, sent.count { it == FlyCommand.FLY_LEFT })
     }
+
+    @Test
+    fun aPictureThatComesDuringTheWaitStartsTheWaitWithThePage() {
+        val controller = open()
+        sendFront()
+        now = 3_000L
+        scheduled.removeAt(0).second()
+        assertEquals(FlyPhase.ARMING, controller.phase)
+
+        // 2026-12-04 on the car: the window drew its first frame 0.9 s after the hold began. The page
+        // went out with the picture, and the session stayed in ARMING until the deferred time — the
+        // layer was open on the cluster and the host was never told.
+        now = 3_400L
+        controller.onPicturePrepared()
+        assertEquals(FlyCommand.FLY_LEFT, sent.last())
+        assertTrue(lines.contains("fly.page prepared"))
+        assertEquals("opened", order.last())
+        assertEquals(FlyPhase.WAITING_FOR_VIDEO, controller.phase)
+
+        // The frame is already there: the mirror's report makes it a picture at once.
+        now = 3_500L
+        controller.onMirrorStarted()
+        controller.onMirrorReady()
+        assertEquals(FlyPhase.PUSHING, controller.phase)
+
+        // The wait's own last chance finds nothing held and changes nothing.
+        now = 7_000L
+        scheduled.toList().forEach { it.second() }
+        assertEquals(1, sent.count { it == FlyCommand.FLY_LEFT })
+        assertEquals(FlyPhase.PUSHING, controller.phase)
+    }
 }
