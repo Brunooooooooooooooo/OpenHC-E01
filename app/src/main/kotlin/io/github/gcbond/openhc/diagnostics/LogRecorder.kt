@@ -43,9 +43,11 @@ internal object LogRecorder {
     const val CURRENT = "log.txt"
     const val PREVIOUS = "log.1.txt"
     /** 编号文件到 `log.<MAX_FILES-1>.txt`（加上 log.txt 一共 [MAX_FILES] 份）。 */
-    const val MAX_FILES = 6
+    // 2026-12-04 车主：投屏一次日志就很多，怕断开晚了前面的被顶掉。6 份 × 4MB（24MB）改成 12 份 × 8MB（96MB），
+    // 实际占用是写了多少算多少，不是一上来就占 96MB。
+    const val MAX_FILES = 12
     const val CRASH = "crash.txt"
-    const val MAX_FILE_BYTES = 4L * 1024 * 1024
+    const val MAX_FILE_BYTES = 8L * 1024 * 1024
     private const val MAX_CRASH_BYTES = 256 * 1024
     private const val MAX_RESTARTS = 20
     private const val RESTART_DELAY_MS = 5_000L
@@ -114,6 +116,34 @@ internal object LogRecorder {
             writeQueued()
             flushQuietly()
         }
+    }
+
+    /**
+     * 车主在诊断页点「清除历史日志」：删掉全部日志文件和崩溃记录，从一份新的 `log.txt` 接着记。
+     * 返回删掉的字节数（现在开始记的日志不受影响）。
+     */
+    fun clear(): Long = synchronized(fileLock) {
+        closeQuietly()
+        var bytes = 0L
+        for (file in logFiles()) {
+            bytes += file.length()
+            file.delete()
+        }
+        dir?.let { File(it, CRASH) }?.delete()
+        written = 0L
+        openWriter()
+        mark("历史日志已清除（车主在诊断页点的），从这一行起重新记")
+        bytes
+    }
+
+    /** 调用时持有 [fileLock]。 */
+    private fun closeQuietly() {
+        try {
+            writer?.close()
+        } catch (_: IOException) {
+            // 关不掉也接着换。
+        }
+        writer = null
     }
 
     /** 在打日志的线程上调：只排队，不碰文件。 */

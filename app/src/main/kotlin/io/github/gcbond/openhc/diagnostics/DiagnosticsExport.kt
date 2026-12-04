@@ -87,16 +87,22 @@ internal object DiagnosticsExport {
     @Volatile
     var liveReport: ((Context) -> String)? = null
 
-    /** 和导出到 U 盘一模一样的报告，直接流式写进一个文件（几十 MB 也不占内存），给 OSS 直传用。阻塞。 */
+    /**
+     * 和导出到 U 盘一模一样的报告，直接流式写进一个文件（几十 MB 也不占内存），给 OSS 直传用。阻塞。
+     * 运行日志只带最新的 [MAX_UPLOAD_LOG_BYTES] 以内（日志总量到 96MB 以后，每 3 分钟自动传一份全量太重），
+     * 超出的最旧几份不带，报告里写明；U 盘导出永远是全量。
+     */
     fun reportToFile(app: Context, file: File) {
         LogRecorder.flush()
-        FileOutputStream(file).use { writeReport(app.applicationContext ?: app, it, Date()) }
+        FileOutputStream(file).use { writeReport(app.applicationContext ?: app, it, Date(), MAX_UPLOAD_LOG_BYTES) }
     }
+
+    const val MAX_UPLOAD_LOG_BYTES = 32L * 1024 * 1024
 
     /** 报告文件名（和 U 盘上的一样）。 */
     fun reportName(): String = DiagnosticsReport.fileName(SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
 
-    private fun writeReport(app: Context, out: OutputStream, now: Date) {
+    private fun writeReport(app: Context, out: OutputStream, now: Date, maxLogBytes: Long = Long.MAX_VALUE) {
         val writer = out.bufferedWriter(Charsets.UTF_8)
         writer.write(DiagnosticsReport.header(facts(app, now)))
         // 诊断页上那一份现场报告（系统信息、root、蓝牙组件、USB、连接状态）：有就一起带上，车主不用再拍屏幕。
@@ -121,10 +127,24 @@ internal object DiagnosticsExport {
             copy(it, writer)
         }
         val logs = LogRecorder.logFiles()
+        // 新的在后。超上限就从最新的往前收，最旧的几份不带（下面写明）。
+        var keptBytes = 0L
+        var keepFrom = logs.size
+        while (keepFrom > 0 && keptBytes + logs[keepFrom - 1].length() <= maxLogBytes) {
+            keepFrom--
+            keptBytes += logs[keepFrom].length()
+        }
+        val kept = logs.drop(keepFrom)
+        val left = logs.take(keepFrom)
         writer.write(DiagnosticsReport.section("日志覆盖范围（先看这里：这份文件里的日志从几点到几点）"))
         writer.write(coverage(logs))
-        writer.write(DiagnosticsReport.section(if (logs.isEmpty()) "运行日志（没有记录：可能这台车机不让本应用读日志）" else "运行日志（旧的在前）"))
-        for (file in logs) copy(file, writer)
+        if (left.isNotEmpty()) {
+            val leftBytes = left.sumOf { it.length() }
+            writer.write("为了上传体积，最旧的 ${left.size} 份（${left.first().name} ～ ${left.last().name}，共 ${leftBytes / 1024 / 1024} MB）没带进来；")
+            writer.write("这份文件里的日志从 ${kept.firstOrNull()?.name ?: "—"} 起。要全的话用 U 盘导出。\n")
+        }
+        writer.write(DiagnosticsReport.section(if (kept.isEmpty()) "运行日志（没有记录：可能这台车机不让本应用读日志）" else "运行日志（旧的在前）"))
+        for (file in kept) copy(file, writer)
         writer.flush()
     }
 
