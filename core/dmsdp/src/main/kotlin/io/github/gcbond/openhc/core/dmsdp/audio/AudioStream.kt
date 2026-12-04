@@ -230,23 +230,40 @@ sealed class AudioEvent {
     }
 
     /**
-     * 声明 PCM 时这台手机的表现（见 [PcmVerdict]）。应用按 [phone] 记下来：失败的手机下次连接改声明 AAC。
-     * [phone] 为 null 表示没收到手机的设备信息、认不出是哪台。
+     * 声音的数据会话换了一种传输方式（[transport] 是换过之后用的）。[reason] 是看出来的依据（[NO_ANSWER]、[ACCEPTED_NO_CONNECT]、
+     * [CONTROL_INSTEAD] 或 [UDP_SILENT]）。
+     *
+     * [remember] 为 true 时依据很硬（手机应答了 TCP 的 SETUP 却不走数据连接），应用可以当场把这台手机记成「要用 UDP」；
+     * 为 false 时只是这次连接里换着试（手机没应答，可能是电话挂断之类的原因让它放弃了这次数据会话，不一定是不会走 TCP），
+     * 应用先别记，等 [TransportConfirmed] 证明换了以后真能出声再记。
      */
-    /**
-     * 手机不认 TCP 方式的数据会话：这次连接之后的数据会话改用 UDP，应用应记下这台手机（下次连接直接用 UDP）。
-     * [phone] 认不出时为 null；[reason] 是看出来的依据（[NO_ANSWER]、[ACCEPTED_NO_CONNECT] 或 [CONTROL_INSTEAD]）。
-     */
-    class TransportFallback(val phone: PhoneRef?, val reason: String = NO_ANSWER) : AudioEvent() {
-        override fun toString() = "手机（${phone ?: "认不出是哪台手机"}）$reason，之后的数据会话改用 UDP"
+    class TransportFallback(
+        val phone: PhoneRef?,
+        val reason: String = NO_ANSWER,
+        val transport: AudioTransport = AudioTransport.UDP,
+        val remember: Boolean = true,
+    ) : AudioEvent() {
+        override fun toString() =
+            "手机（${phone ?: "认不出是哪台手机"}）$reason，之后的数据会话改用${transport.label}" +
+                if (remember) "" else "（先不记成固定用 ${transport.label}，连上了才算）"
 
         companion object {
             const val NO_ANSWER = "不应答 TCP 方式的 SETUP"
             const val ACCEPTED_NO_CONNECT = "应答了 TCP 方式的 SETUP、却好几次都不连数据端口"
             const val CONTROL_INSTEAD = "应答了 TCP 方式的 SETUP、却不连数据端口，把声音改从控制连接送"
+            const val UDP_SILENT = "连续几个数据会话用 UDP 都不应答、也不出声"
         }
     }
 
+    /**
+     * 这台手机用 [transport] 真的把声音连到了车机的数据端口：这种传输方式在它身上是通的。
+     * 应用按 [phone] 记下（UDP 通了才把它记成「要用 UDP」；TCP 通了就把那条记录去掉），[phone] 认不出时为 null。
+     */
+    class TransportConfirmed(val phone: PhoneRef?, val transport: AudioTransport) : AudioEvent() {
+        override fun toString() = "手机（${phone ?: "认不出是哪台手机"}）用 ${transport.label} 连上了数据端口，声音这条路是通的"
+    }
+
+    /** 声明 PCM 时这台手机的表现（见 [PcmVerdict]）。应用按 [phone] 记下来：失败的手机下次连接改声明 AAC。[phone] 为 null 表示认不出是哪台。 */
     class CodecVerdict(val phone: PhoneRef?, val verdict: PcmVerdict) : AudioEvent() {
         override fun toString() = "PCM 判定（${phone ?: "认不出是哪台手机"}）：${verdict.label}" +
             if (verdict.failure) "，下次连接这台手机可能改用 AAC" else ""

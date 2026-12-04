@@ -10,6 +10,7 @@ import io.github.gcbond.openhc.core.dmsdp.audio.AudioPacket
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioRoute
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamInfo
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
+import io.github.gcbond.openhc.core.dmsdp.audio.AudioTransport
 import io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus
 import io.github.gcbond.openhc.core.dmsdp.audio.PcmByteOrder
 import io.github.gcbond.openhc.core.dmsdp.audio.PhoneAudioFocus
@@ -182,10 +183,8 @@ internal class AudioOutput(
             is AudioEvent.StreamRouted ->
                 if (event.unknownUsage) Log.w(TAG, "[$attemptId] SSRC ${event.ssrc} 带的用途 ${event.usage} 不认识，按媒体放")
             is AudioEvent.CodecVerdict -> onVerdict(event)
-            is AudioEvent.TransportFallback -> event.phone?.let { phone ->
-                prefs.addUdpPhone(phone)
-                Log.i(TAG, "[$attemptId] $event；记下这台手机，下次连接直接用 UDP")
-            }
+            is AudioEvent.TransportFallback -> onTransportFallback(event)
+            is AudioEvent.TransportConfirmed -> onTransportConfirmed(event)
             is AudioEvent.Ended -> {
                 stopSession(event.stream.dataSessionId, "数据会话结束（${event.reason.label}）")
                 // 手机拆掉数据会话就是不放了：焦点一并放掉（通话中的通话焦点除外），它重新出声时会再要；被新的替换时不放。
@@ -366,6 +365,43 @@ internal class AudioOutput(
             else -> "记下：这台手机能用 PCM"
         }
         Log.i(TAG, "[$attemptId] $phone：${event.verdict.label}；$outcome")
+    }
+
+    /**
+     * 声音的传输方式换了（TCP ↔ UDP）。依据硬（手机应答了 SETUP 却不走数据连接）才当场把这台手机记成「要用 UDP」；
+     * 只是没应答的不记：电话挂断、语音助手退出这类情况，手机也会放弃刚开始的那一次数据会话，一次没应答不代表它不会走 TCP
+     * （2026-12-04 实车：一通电话挂断后手机被记成 UDP，这台纯血鸿蒙不应答 UDP 的 SETUP，之后三次连接全没声）。
+     * 换成 UDP 之后真的出声了，由 [onTransportConfirmed] 记。
+     */
+    private fun onTransportFallback(event: AudioEvent.TransportFallback) {
+        val phone = event.phone
+        val remember = event.remember && event.transport == AudioTransport.UDP
+        if (phone != null && remember) {
+            prefs.addUdpPhone(phone)
+            Log.i(TAG, "[$attemptId] $event；记下这台手机，下次连接直接用 UDP")
+        } else {
+            Log.i(TAG, "[$attemptId] $event" + if (phone == null) "（认不出是哪台手机，不记）" else "")
+        }
+    }
+
+    /** 这台手机用这种方式真的把声音连到了数据端口：UDP 通了才把它记成「要用 UDP」；TCP 通了就把那条记录去掉。 */
+    private fun onTransportConfirmed(event: AudioEvent.TransportConfirmed) {
+        val phone = event.phone
+        if (phone == null) {
+            Log.i(TAG, "[$attemptId] $event（认不出是哪台手机，不记）")
+            return
+        }
+        when (event.transport) {
+            AudioTransport.UDP -> {
+                prefs.addUdpPhone(phone)
+                Log.i(TAG, "[$attemptId] $event；记下这台手机，下次连接直接用 UDP")
+            }
+            AudioTransport.TCP -> {
+                val removed = prefs.forgetUdpPhone(phone)
+                Log.i(TAG, "[$attemptId] $event" + if (removed) "；去掉「要用 UDP」的记录，下次连接用 TCP" else "")
+            }
+            AudioTransport.FILLP -> Unit
+        }
     }
 
     /**

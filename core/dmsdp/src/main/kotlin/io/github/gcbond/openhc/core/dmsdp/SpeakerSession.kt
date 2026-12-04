@@ -38,6 +38,11 @@ import io.github.gcbond.openhc.core.dmsdp.audio.SpeakerPlan
  * 5. 手机拆除：同样的 `SET_PARAMETER`，正文是 `msdp_trigger_method: TEARDOWN`。车机回 200、关掉这次的资源。
  *    手机不接受 SETUP 时约 8 秒后拆除、再触发，这条路会反复走。
  *
+ * 传输方式（[transport]）：新鸿蒙的手机走 TCP；老鸿蒙不走，改用 UDP。换过方式不等于以后就定了：TCP 没应答要连续两次才换 UDP，
+ * 用 UDP 也连续两次等不到声音就换回 TCP；应用按 [AudioEvent.TransportConfirmed]（这种方式的端口真的连上了）记每台手机，
+ * 而不是按一次没应答就永久记成 UDP（2026-12-04 实车：一通电话挂断让手机放弃了刚开始的数据会话，手机被记成 UDP，
+ * 之后三次连接全都没声，直到重装）。
+ *
  * 服务类型有两个号：服务声明里是 4，数据会话消息（200、SETUP）里是 3，不能混用。
  *
  * 声明给手机的能力（2102 里 PCM 还是 AAC）在第一次用到时按连上的手机定下来（[SpeakerPlan]），SETUP 的 `Codec` 跟着它；
@@ -72,11 +77,30 @@ internal class SpeakerSession(
     /** 控制连接上送来的声音（见 [ControlChannelAudio]）：拼组、按一路声音交出；参数在第一组时定下。 */
     private val controlAudio = ControlChannelAudio()
 
-    /** 这次连接里手机不认 TCP（或记着要用 UDP），之后的数据会话都用 UDP。 */
+    /** 这次连接里手机不认 TCP（或记着要用 UDP），之后的数据会话都用 UDP；用 UDP 也没声时会换回 TCP（见 [end]）。 */
     private var udpFallback = false
 
     /** 这次连接里「应答了 TCP 的 SETUP、却一直不连数据端口」的数据会话数（见 [end]）。 */
     private var answeredNoConnect = 0
+
+    /**
+     * 这次连接里连续几个 TCP 方式的数据会话是「手机没应答 SETUP 就拆掉了」（见 [end]）。一次不算数：电话挂断、
+     * 语音助手退出这类情况手机也会放弃刚开始的那次数据会话，跟「不会走 TCP」分不开；连续两次才换 UDP。
+     */
+    private var tcpNoAnswer = 0
+
+    /** 这次连接里用 UDP 连续几个数据会话一个声音包都没等到（见 [end]）：说明换了也没用，换回 TCP。 */
+    private var udpSilent = 0
+
+    /** 这次连接里已经因为用 UDP 没声换回过 TCP：之后的会话不再按 UDP 名单回到 UDP（名单是连接开始时的快照）。 */
+    private var udpListOverruled = false
+
+    /** 这次连接里传输方式来回换了几次；超过 [MAX_TRANSPORT_SWITCHES] 就不再换（停在 TCP 上）。 */
+    private var transportSwitches = 0
+    private var transportStuckNoted = false
+
+    /** 这次连接里已经报过「用这种传输方式连上了数据端口」的方式。 */
+    private val confirmed = HashSet<AudioTransport>(2)
 
     /** 控制连接上的一路声音：各用各的播放端会话号和包。 */
     private class ControlStream(val info: AudioStreamInfo, val packet: AudioPacket) {
@@ -246,6 +270,16 @@ internal class SpeakerSession(
         stream.data = Link(stream)
         val after = if (stream.setupAtMillis >= 0) nowMillis - stream.setupAtMillis else null
         emit(AudioEvent.PeerConnected(stream.info, after))
+        // 数据端口真的连上了：这种传输方式在这台手机身上是通的，应用据此记（或改）它的记录。
+        when (stream.info.transport) {
+            AudioTransport.TCP -> tcpNoAnswer = 0
+            AudioTransport.UDP -> udpSilent = 0
+            AudioTransport.FILLP -> Unit
+        }
+        if (confirmed.add(stream.info.transport)) {
+            note(stream.info, "手机用 ${stream.info.transport.label} 连上了数据端口，这种传输方式在这台手机上是通的")
+            emit(AudioEvent.TransportConfirmed(peer, stream.info.transport))
+        }
     }
 
     fun feed(data: ByteArray, offset: Int, length: Int, out: DmsdpSession.Outputs) = using(out) {
@@ -287,9 +321,8 @@ internal class SpeakerSession(
         val stream = current ?: return
         if (udpFallback || speaker.transport != AudioTransport.TCP || stream.info.transport != AudioTransport.TCP) return
         if (stream.data != null || stream.acceptedAtMillis < 0 || nowMillis - stream.acceptedAtMillis < ACCEPTED_NO_CONNECT_MILLIS) return
-        udpFallback = true
         note(stream.info, "手机应答了 SETUP，${(nowMillis - stream.acceptedAtMillis) / 1000} 秒都没连数据端口，声音一直从控制连接送：之后的数据会话改用 UDP")
-        emit(AudioEvent.TransportFallback(peer, AudioEvent.TransportFallback.CONTROL_INSTEAD))
+        useUdp(AudioEvent.TransportFallback.CONTROL_INSTEAD, remember = true)
     }
 
     /**
@@ -432,7 +465,10 @@ internal class SpeakerSession(
         val stream = setups.remove(cseq) ?: return
         val after = if (stream.setupAtMillis >= 0) nowMillis - stream.setupAtMillis else -1
         stream.answer = message.startLine
-        if (message.statusCode == STATUS_CODE_OK) stream.acceptedAtMillis = nowMillis
+        if (message.statusCode == STATUS_CODE_OK) {
+            stream.acceptedAtMillis = nowMillis
+            if (stream.info.transport == AudioTransport.TCP) tcpNoAnswer = 0
+        }
         emit(AudioEvent.SetupAnswered(stream.info, message.startLine, message.statusCode, message.headers, after))
         when {
             stream !== current -> note(stream.info, "这个应答属于已经结束的数据会话，忽略")
@@ -474,13 +510,13 @@ internal class SpeakerSession(
 
     /**
      * 这次数据会话用的传输方式：调试强制 UDP 时一律 UDP；否则手机在 UDP 名单里、或这次连接里已经因为它不认 TCP 改过，
-     * 用 UDP；其余用 TCP。
+     * 用 UDP；其余用 TCP。记着要用 UDP 的手机连续几个会话用 UDP 也没声时，[end] 会把它换回 TCP。
      */
     private fun transport(): AudioTransport {
         if (speaker.transport != AudioTransport.TCP) return speaker.transport
         if (udpFallback) return AudioTransport.UDP
         val phone = peer
-        if (phone != null && phone.listedIn(speaker.udpPhones)) {
+        if (!udpListOverruled && phone != null && phone.listedIn(speaker.udpPhones)) {
             udpFallback = true
             note(null, "${phone}（HiCar ${phone.version ?: "版本未知"}）记着要用 UDP，数据会话用 UDP")
             return AudioTransport.UDP
@@ -489,6 +525,7 @@ internal class SpeakerSession(
         if (major != null && major < TCP_MIN_HICAR_MAJOR) {
             // HiCar 14 及更早的手机（老鸿蒙、荣耀等）不走 TCP 方式的声音连接：有的不应答，有的应答了却把声音塞进控制连接、
             // 几路不带路号；用 UDP 时它们正常连数据连接、按路号分开送。直接从 UDP 开始，省掉第一次连接试 TCP 的那一段。
+            // （它们要是用 UDP 也没声，[end] 同样会换回 TCP 试。）
             udpFallback = true
             note(null, "${phone}（HiCar ${phone.version}）早于 $TCP_MIN_HICAR_MAJOR，数据会话直接用 UDP")
             return AudioTransport.UDP
@@ -496,14 +533,59 @@ internal class SpeakerSession(
         return AudioTransport.TCP
     }
 
+    /**
+     * 换成 UDP（[reason] 是依据）。依据硬（[remember]：手机应答了 SETUP 却不走数据连接）时应用当场记下这台手机；
+     * 只是没应答时不记，等 UDP 真的出声（[AudioEvent.TransportConfirmed]）再记。来回换的次数到了上限就不换。
+     */
+    private fun useUdp(reason: String, remember: Boolean) {
+        if (udpFallback || !maySwitchTransport()) return
+        udpFallback = true
+        tcpNoAnswer = 0
+        emit(AudioEvent.TransportFallback(peer, reason, AudioTransport.UDP, remember))
+    }
+
+    /** 用 UDP 也等不到声音：换回 TCP。名单（连接开始时的快照）这次不再看它；来回换的次数到了上限就不换。 */
+    private fun backToTcp() {
+        if (!udpFallback || !maySwitchTransport()) return
+        udpFallback = false
+        udpListOverruled = true
+        udpSilent = 0
+        emit(AudioEvent.TransportFallback(peer, AudioEvent.TransportFallback.UDP_SILENT, AudioTransport.TCP, remember = false))
+    }
+
+    private fun maySwitchTransport(): Boolean {
+        if (transportSwitches < MAX_TRANSPORT_SWITCHES) {
+            transportSwitches++
+            return true
+        }
+        if (!transportStuckNoted) {
+            transportStuckNoted = true
+            note(current?.info, "这次连接里声音的传输方式已经来回换了 $transportSwitches 次都没出声，不再换")
+        }
+        return false
+    }
+
+    /**
+     * 这个数据会话是按 UDP 发的 SETUP、车机这边的 UDP 端口也开好了（调试强制 UDP 的会话不算，那种不参与换回 TCP）。
+     * 这种会话结束时手机还没连上，就算一次「UDP 没等到声音」（见 [end]）。
+     */
+    private fun isUdpSession(stream: Stream): Boolean =
+        stream.info.transport == AudioTransport.UDP && speaker.transport == AudioTransport.TCP && stream.port != 0
+
     /** [nowMillis] 为 null 时不判断「应答了却不连」（例如车机自己开不了端口）。 */
     private fun end(stream: Stream, reason: AudioEndReason, nowMillis: Long?) {
         val tcpAsked = stream.info.transport == AudioTransport.TCP && !udpFallback &&
             speaker.transport == AudioTransport.TCP && stream.port != 0 && stream.data == null
-        // 手机对 TCP 方式的 SETUP 一直没有应答、也没连数据端口就拆掉了：它不认 TCP（老鸿蒙），之后改用 UDP。
+        // 手机对 TCP 方式的 SETUP 一直没有应答、也没连数据端口就拆掉了。老鸿蒙就是这样（它不认 TCP）；但电话挂断、
+        // 语音助手退出时手机也会放弃刚开始的那一次，所以一次不下结论：连续 TCP_NO_ANSWER_SESSIONS 次才换 UDP，且不当场记。
         if (tcpAsked && reason == AudioEndReason.PEER_TEARDOWN && stream.answer == null) {
-            udpFallback = true
-            emit(AudioEvent.TransportFallback(peer, AudioEvent.TransportFallback.NO_ANSWER))
+            tcpNoAnswer++
+            note(
+                stream.info,
+                "手机没应答 SETUP 就把数据会话拆掉了（这次连接连续第 $tcpNoAnswer 次）" +
+                    if (tcpNoAnswer < TCP_NO_ANSWER_SESSIONS) "，再有一次才换 UDP" else "：之后的数据会话改用 UDP",
+            )
+            if (tcpNoAnswer >= TCP_NO_ANSWER_SESSIONS) useUdp(AudioEvent.TransportFallback.NO_ANSWER, remember = false)
         } else if (tcpAsked && nowMillis != null && stream.acceptedAtMillis >= 0 &&
             nowMillis - stream.acceptedAtMillis >= ACCEPTED_NO_CONNECT_MILLIS
         ) {
@@ -516,8 +598,21 @@ internal class SpeakerSession(
                     "（这次连接第 $answeredNoConnect 次）",
             )
             if (answeredNoConnect >= ACCEPTED_NO_CONNECT_SESSIONS) {
-                udpFallback = true
-                emit(AudioEvent.TransportFallback(peer, AudioEvent.TransportFallback.ACCEPTED_NO_CONNECT))
+                useUdp(AudioEvent.TransportFallback.ACCEPTED_NO_CONNECT, remember = true)
+            }
+        } else if (isUdpSession(stream) && reason != AudioEndReason.LISTEN_FAILED) {
+            // 用 UDP 的数据会话结束了，手机却连一个包都没送来（没应答、或应答了也没连数据端口）：换 UDP 没解决问题，
+            // 换回 TCP（记着要用 UDP 的手机也走这条，连上 TCP 之后应用把那条记录去掉）。连续 UDP_SILENT_SESSIONS 次才换。
+            if (stream.data != null) {
+                udpSilent = 0
+            } else {
+                udpSilent++
+                note(
+                    stream.info,
+                    "用 UDP 的数据会话结束时手机还没送来声音（这次连接连续第 $udpSilent 次）" +
+                        if (udpSilent < UDP_SILENT_SESSIONS) "，再有一次才换回 TCP" else "：之后的数据会话换回 TCP",
+                )
+                if (udpSilent >= UDP_SILENT_SESSIONS) backToTcp()
             }
         }
         stream.data?.finish()
@@ -637,6 +732,15 @@ internal class SpeakerSession(
 
         /** 同一次连接里「应答了却不连」出现这么多次，就改用 UDP。 */
         const val ACCEPTED_NO_CONNECT_SESSIONS = 2
+
+        /** 同一次连接里 TCP 方式的数据会话连续这么多次「没应答就拆掉」，才改用 UDP（一次不算，见 [tcpNoAnswer]）。 */
+        const val TCP_NO_ANSWER_SESSIONS = 2
+
+        /** 同一次连接里 UDP 方式的数据会话连续这么多次一个声音包都没来，就换回 TCP。 */
+        const val UDP_SILENT_SESSIONS = 2
+
+        /** 同一次连接里传输方式最多来回换这么多次（再换就不出声了，停在当前方式上）。 */
+        const val MAX_TRANSPORT_SWITCHES = 4
 
         private const val CONTROL_GROUP_HEAD_SHOWN = 32
         private const val MAX_VERSION_CHARS = 32

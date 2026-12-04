@@ -129,6 +129,18 @@ class AudioPreferences(context: Context) {
         prefs.edit { putStringSet(KEY_UDP_PHONES, now) }
     }
 
+    /**
+     * 去掉一台手机「要用 UDP」的记录（它用 TCP 连上过数据端口，说明那条记录不对）：返回有没有去掉东西。
+     * 这台手机别的 HiCar 版本的条目一起去掉。
+     */
+    fun forgetUdpPhone(phone: PhoneRef): Boolean = synchronized(LOCK) {
+        val now = prefs.getStringSet(KEY_UDP_PHONES, null)?.toMutableSet() ?: return@synchronized false
+        if (now.isEmpty()) return@synchronized false
+        val removed = now.removeAll { PhoneRef.entryOf(it, phone.key) }
+        if (removed) prefs.edit { putStringSet(KEY_UDP_PHONES, now) }
+        removed
+    }
+
     /** 下一次连接的音频设置；关掉声音时为 null（不声明扬声器，声音留在手机上）。 */
     fun toSettings(): AudioSettings? = if (enabled) {
         AudioSettings(transport, codec, multiBus, if (codec == AudioCodec.PCM) pcmFallbacks().aacPhones() else emptySet(), udpPhones())

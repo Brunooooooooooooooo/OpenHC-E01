@@ -329,22 +329,160 @@ class SpeakerSessionTest {
         outputs.filterIsInstance<DmsdpAction.Send>().map { String(phone.openControlFrame(it.bytes)) }.last { it.startsWith("SETUP ") }
 
     /**
-     * 传输方式按手机选：先 TCP；手机不应答 TCP 的 SETUP、直接拆掉数据会话，就发「改用 UDP」事件，之后的数据会话用 UDP。
+     * 传输方式按手机选：先 TCP。手机不应答 TCP 的 SETUP、直接拆掉数据会话：一次不下结论（电话挂断、语音助手退出这类情况，
+     * 手机也会放弃刚开始的那一次），还用 TCP；连续两次才换 UDP，而且不当场记成「要用 UDP」——依据不硬，要等 UDP 真的连上才记。
      */
     @Test
-    fun phoneIgnoringTcpSetupMakesLaterSessionsUseUdp() {
+    fun phoneIgnoringTcpSetupTwiceMakesLaterSessionsUseUdpWithoutRemembering() {
         val audio = AudioRecorder()
         val session = toSetupSent(audio)
         session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", cseq = "6"), 4_000)
+        assertTrue(audio.events.none { it is AudioEvent.TransportFallback }, "第一次只记一笔，还用 TCP")
+        val second = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "78", cseq = "7"), 4_100)
+        assertEquals(AudioTransport.TCP, second.filterIsInstance<DmsdpAction.OpenAudioListeners>().single().transport)
+        session.audioListenersReady(40200, 4_150)
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "78", cseq = "8"), 7_000)
         val fallback = audio.only<AudioEvent.TransportFallback>()
         assertEquals(PhoneRef.keyOf(Synthetic.PEER_ID), fallback.phone?.key)
-        val next = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "78", cseq = "7"), 4_100)
+        assertEquals(AudioEvent.TransportFallback.NO_ANSWER, fallback.reason)
+        assertEquals(AudioTransport.UDP, fallback.transport)
+        assertFalse(fallback.remember, "没应答不算硬依据，不当场记")
+        assertTrue(audio.events.none { it is AudioEvent.TransportConfirmed }, "还没真出声，不报「通了」")
+
+        val next = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "79", cseq = "9"), 7_100)
         assertEquals(AudioTransport.UDP, next.filterIsInstance<DmsdpAction.OpenAudioListeners>().single().transport)
-        val setup = lastSetup(session.audioListenersReady(40200, 4_150))
+        val setup = lastSetup(session.audioListenersReady(40200, 7_150))
         assertTrue("Fillp: 0" in setup && "TCP:" !in setup, setup)
-        // 改过之后不再重复发事件。
-        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "78", cseq = "8"), 7_000)
+        // 改过之后 UDP 真的连上了：报一次「UDP 通了」（应用这时才记这台手机），之后不重复。
+        session.onConnected(DmsdpChannel.AUDIO, 7_200)
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "79", cseq = "10"), 10_000)
         assertEquals(1, audio.events.count { it is AudioEvent.TransportFallback })
+        val confirmed = audio.only<AudioEvent.TransportConfirmed>()
+        assertEquals(AudioTransport.UDP, confirmed.transport)
+        assertEquals(PhoneRef.keyOf(Synthetic.PEER_ID), confirmed.phone?.key)
+        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "80", cseq = "11"), 10_100)
+        session.audioListenersReady(40200, 10_150)
+        session.onConnected(DmsdpChannel.AUDIO, 10_200)
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "80", cseq = "12"), 13_000)
+        assertEquals(1, audio.events.count { it is AudioEvent.TransportConfirmed }, "同一次连接只报一次")
+        // 出过声之后再拆掉一次不算「UDP 没声」。
+        assertEquals(1, audio.events.count { it is AudioEvent.TransportFallback })
+    }
+
+    /**
+     * 2026-12-04 实车：一通电话挂断，手机把刚开始的 TCP 数据会话没应答就拆了（第一次）；下一次照常用 TCP、几十毫秒就连上。
+     * 这样的一次不能让手机以后都走 UDP。
+     */
+    @Test
+    fun aSingleAbortedTcpSessionDoesNotTurnThePhoneToUdp() {
+        val audio = AudioRecorder()
+        val session = toSetupSent(audio)
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", cseq = "6"), 4_000)
+        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "78", cseq = "7"), 4_100)
+        val setup = lastSetup(session.audioListenersReady(40200, 4_150))
+        accept(session, cseqOf(setup), 4_163)
+        session.onConnected(DmsdpChannel.AUDIO, 4_180)
+        val confirmed = audio.only<AudioEvent.TransportConfirmed>()
+        assertEquals(AudioTransport.TCP, confirmed.transport)
+        assertEquals(PhoneRef.keyOf(Synthetic.PEER_ID), confirmed.phone?.key)
+        assertTrue(audio.events.none { it is AudioEvent.TransportFallback }, audio.events.toString())
+        // 应答过一次，连续计数清零：再拆掉一次也只是记一笔。
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "78", cseq = "8"), 20_000)
+        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "79", cseq = "9"), 20_100)
+        session.audioListenersReady(40200, 20_150)
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "79", cseq = "10"), 23_000)
+        assertTrue(audio.events.none { it is AudioEvent.TransportFallback }, "连上过 TCP，再有一次没应答也不换 UDP")
+        val again = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "80", cseq = "11"), 23_100)
+        assertEquals(AudioTransport.TCP, again.filterIsInstance<DmsdpAction.OpenAudioListeners>().single().transport)
+    }
+
+    /**
+     * 手机被记在 UDP 名单里、可它用 UDP 既不应答也不出声（2026-12-04 实车：纯血鸿蒙）：连续两个数据会话没等到声音就换回 TCP，
+     * 用 TCP 连上后报「TCP 通了」（应用据此去掉那条记录），之后一直用 TCP。
+     */
+    @Test
+    fun aListedPhoneThatStaysSilentOnUdpGoesBackToTcp() {
+        val audio = AudioRecorder()
+        val session = speakerSession(speaker = DmsdpConfig.Speaker(udpPhones = setOf(PhoneRef.keyOf(Synthetic.PEER_ID))), audio = audio)
+        session.phoneDeviceInfo()
+        session.speakerProfile()
+        fun transport(vararg outputs: List<DmsdpOutput>): AudioTransport =
+            outputs.asSequence().flatten().filterIsInstance<DmsdpAction.OpenAudioListeners>().single().transport
+        assertEquals(AudioTransport.UDP, transport(session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS"), 1_000)))
+        session.audioListenersReady(40200, 1_050)
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", cseq = "6"), 4_000)
+        assertTrue(audio.events.none { it is AudioEvent.TransportFallback }, "第一次只记一笔")
+
+        // 第二个会话：手机应答了 SETUP 却不连数据端口——一样算没出声。
+        val second = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "78", cseq = "7"), 4_100)
+        assertEquals(AudioTransport.UDP, transport(second))
+        accept(session, cseqOf(lastSetup(session.audioListenersReady(40200, 4_150))), 4_200)
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "78", cseq = "8"), 8_000)
+        val fallback = audio.only<AudioEvent.TransportFallback>()
+        assertEquals(AudioEvent.TransportFallback.UDP_SILENT, fallback.reason)
+        assertEquals(AudioTransport.TCP, fallback.transport)
+        assertFalse(fallback.remember)
+
+        val next = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "79", cseq = "9"), 8_100)
+        assertEquals(AudioTransport.TCP, transport(next))
+        val setup = lastSetup(session.audioListenersReady(40200, 8_150))
+        assertTrue("TCP: 1" in setup, setup)
+        accept(session, cseqOf(setup), 8_163)
+        session.onConnected(DmsdpChannel.AUDIO, 8_180)
+        val confirmed = audio.only<AudioEvent.TransportConfirmed>()
+        assertEquals(AudioTransport.TCP, confirmed.transport)
+        assertEquals(PhoneRef.keyOf(Synthetic.PEER_ID), confirmed.phone?.key)
+        // 之后一直用 TCP，不再报「通了」。
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "79", cseq = "10"), 30_000)
+        val again = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "80", cseq = "11"), 30_100)
+        assertEquals(AudioTransport.TCP, transport(again))
+        assertEquals(1, audio.events.count { it is AudioEvent.TransportConfirmed })
+    }
+
+    /**
+     * 两种方式都不出声：来回换（TCP 没应答两次 → UDP，UDP 没声两次 → TCP …），换满次数就停在 TCP 上不再换，
+     * 免得整次连接都在换方式、永远没有声音。
+     */
+    @Test
+    fun switchingStopsAfterTooManyRoundsAndStaysOnTcp() {
+        val audio = AudioRecorder()
+        val session = toSetupSent(audio)
+        var id = 77
+        var cseq = 100
+        var at = 4_000L
+
+        /** 一个数据会话：手机没应答 SETUP 就拆掉；返回它用的传输方式。 */
+        fun abortedSession(): AudioTransport {
+            val sessionId = (++id).toString()
+            val out = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = sessionId, cseq = (cseq++).toString()), at)
+            at += 100
+            val transport = out.filterIsInstance<DmsdpAction.OpenAudioListeners>().single().transport
+            session.audioListenersReady(40200, at)
+            session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = sessionId, cseq = (cseq++).toString()), at + 2_900)
+            at += 3_000
+            return transport
+        }
+        // 第一个会话（77）没应答就拆了：记一笔。
+        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", cseq = "6"), at)
+        val transports = (1..10).map { abortedSession() }
+        assertEquals(
+            listOf(AudioTransport.TCP, AudioTransport.UDP, AudioTransport.UDP, AudioTransport.TCP, AudioTransport.TCP,
+                AudioTransport.UDP, AudioTransport.UDP, AudioTransport.TCP, AudioTransport.TCP, AudioTransport.TCP),
+            transports,
+        )
+        val fallbacks = audio.events.filterIsInstance<AudioEvent.TransportFallback>()
+        assertEquals(
+            listOf(AudioTransport.UDP, AudioTransport.TCP, AudioTransport.UDP, AudioTransport.TCP),
+            fallbacks.map { it.transport },
+        )
+        assertEquals(
+            listOf(AudioEvent.TransportFallback.NO_ANSWER, AudioEvent.TransportFallback.UDP_SILENT, AudioEvent.TransportFallback.NO_ANSWER,
+                AudioEvent.TransportFallback.UDP_SILENT),
+            fallbacks.map { it.reason },
+        )
+        assertTrue(fallbacks.none { it.remember }, "只是换着试，都不当场记")
+        assertTrue(audio.events.any { it is AudioEvent.Note && "不再换" in it.message }, audio.events.toString())
+        assertTrue(audio.events.none { it is AudioEvent.TransportConfirmed })
     }
 
     private fun cseqOf(setup: String): String = Regex("CSeq: (\\d+)").find(setup)!!.groupValues[1]
