@@ -116,13 +116,54 @@ internal object OssUpload {
         return t
     }
 
-    /** 把诊断报告传上去；返回文件地址。阻塞。失败也记一行日志（界面上那行容易看不见）。 */
-    fun uploadReport(context: Context, config: Config): String {
+    /**
+     * 传过的每一份日志（手动和自动的都记，最新的在前；最多 [HISTORY_MAX] 条）。诊断页的「上传日志到服务器」弹窗把它列出来，
+     * 车主不用翻日志找地址。只在车机的私有偏好里（`server_oss` 的 `history`）。
+     */
+    class HistoryEntry(val at: Long, val why: String, val kb: Long, val url: String)
+
+    private const val HISTORY_MAX = 40
+
+    fun history(context: Context): List<HistoryEntry> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("history", "[]") ?: "[]"
+        val out = ArrayList<HistoryEntry>()
+        try {
+            val a = JSONArray(raw)
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                out.add(HistoryEntry(o.optLong("at"), o.optString("why"), o.optLong("kb"), o.optString("url")))
+            }
+        } catch (_: Exception) {
+            // 列表坏了就当没有，不影响上传。
+        }
+        return out
+    }
+
+    private fun recordHistory(context: Context, why: String, file: File, url: String) {
+        try {
+            val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val a = JSONArray()
+            a.put(JSONObject().put("at", System.currentTimeMillis()).put("why", why).put("kb", file.length() / 1024).put("url", url))
+            for (e in history(context)) {
+                if (a.length() >= HISTORY_MAX) break
+                a.put(JSONObject().put("at", e.at).put("why", e.why).put("kb", e.kb).put("url", e.url))
+            }
+            p.edit().putString("history", a.toString()).apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "上传历史没记上：${e.message}")
+        }
+    }
+
+    /**
+     * 把诊断报告传上去；返回文件地址。阻塞。失败也记一行日志（界面上那行容易看不见）。
+     * [why] 是这次为什么传（「手动」「投屏中」「投屏结束」），只进上传历史。
+     */
+    fun uploadReport(context: Context, config: Config, why: String = "手动"): String {
         // 报告先落到缓存文件，再边读边发（日志保留量到 24MB 以后整份放内存会把车机的堆撑爆）。
         val file = File(context.cacheDir, "oss-report.tmp")
         try {
             DiagnosticsExport.reportToFile(context, file)
-            return uploadFile(context, config, file, DiagnosticsExport.reportName())
+            return uploadFile(context, config, file, DiagnosticsExport.reportName(), why)
         } catch (e: Exception) {
             Log.w(TAG, "诊断报告传 OSS 失败：${e.message}")
             throw e
@@ -131,7 +172,7 @@ internal object OssUpload {
         }
     }
 
-    private fun uploadFile(context: Context, config: Config, file: File, name: String): String {
+    private fun uploadFile(context: Context, config: Config, file: File, name: String, why: String): String {
         val t = ticket(config)
         val key = t.resolveKey(name)
         val host = t.fileHost.trimEnd('/')
@@ -160,6 +201,7 @@ internal object OssUpload {
         val url = "$host/$key"
         Log.i(TAG, "诊断报告 $name（${file.length() / 1024} KB）已传到 OSS：$url")
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong("lastAt", System.currentTimeMillis()).apply()
+        if (why.isNotBlank()) recordHistory(context, why, file, url)
         return url
     }
 
@@ -183,7 +225,7 @@ internal object OssUpload {
         }
         Thread({
             try {
-                val r = runCatching { uploadReport(app, config) }
+                val r = runCatching { uploadReport(app, config, why) }
                 if (r.isSuccess) Log.i(TAG, "$why：自动传到 OSS ${r.getOrThrow()}")
                 else Log.w(TAG, "$why：自动传 OSS 失败 ${r.exceptionOrNull()?.message}")
             } finally {
