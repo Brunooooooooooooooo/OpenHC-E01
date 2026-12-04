@@ -73,7 +73,8 @@ Android: 5.1 (API 22)
 |---|---|
 | ![桌面](screenshots/04-home-screen.png) | ![应用列表](screenshots/05-app-list.png) |
 | ![日历](screenshots/01-calendar.png) | ![音乐首页](screenshots/02-music-home.png) |
-| ![设置](screenshots/03-settings.png) | |
+| ![设置](screenshots/03-settings.png) |<img width="1920" height="720" alt="a150a158ed3e1c27625ded43dee5cb31" src="https://github.com/user-attachments/assets/b7e3ac5b-56ad-4417-b1b0-856fe32f545f" />
+ |
 
 ## 风险声明
 
