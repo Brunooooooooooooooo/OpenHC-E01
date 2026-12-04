@@ -73,7 +73,6 @@ Android: 5.1 (API 22)
 <img width="1920" height="720" alt="709591f11f4412c9eb5e68d0faf336c4" src="https://github.com/user-attachments/assets/a5b2f356-994f-461b-a875-888561de72d0" />
 <img width="1920" height="720" alt="9cbe058b9f6784fd4fcb0b5523603bae" src="https://github.com/user-attachments/assets/6d20c53a-2b8d-4dc4-9b04-1a9ca0b042ab" />
 <img width="1920" height="720" alt="8b260e491cf59641120b9a49c3f1271d" src="https://github.com/user-attachments/assets/d0255a00-76aa-4003-81dc-1751e69bba2c" />
-<img width="1920" height="720" alt="0115538cde411adc2e5311491c583646" src="https://github.com/user-attachments/assets/1025f30d-8cb7-4801-acf2-091dd3d07a41" />
 <img width="1920" height="720" alt="34bf07d58736ae46d93538eed6240b7d" src="https://github.com/user-attachments/assets/e8f408b3-b965-4585-97c0-91261606b874" />
 <img width="1920" height="720" alt="a150a158ed3e1c27625ded43dee5cb31" src="https://github.com/user-attachments/assets/b7e3ac5b-56ad-4417-b1b0-856fe32f545f" />
 
