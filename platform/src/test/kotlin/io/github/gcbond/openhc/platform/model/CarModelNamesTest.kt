@@ -8,14 +8,32 @@ class CarModelNamesTest {
 
     @Test
     fun knownModelCodesGiveTheirCarName() {
+        // 实车（SX12QJ）和车友的车机（FS11GQJ）：后缀不同，按前 4 位认。
         assertEquals("ICON", CarModelNames.nameFor("SX12QJ"))
         assertEquals("ICON", CarModelNames.nameFor(" sx12qj "))
+        assertEquals("ICON", CarModelNames.nameFor("SX12"))
         assertEquals("星瑞", CarModelNames.nameFor("FS11GQJ"))
+        assertEquals("嘉际", CarModelNames.nameFor("VF11"))
+        assertEquals("嘉际", CarModelNames.nameFor("vf11xxxx"))
+        assertEquals("豪越", CarModelNames.nameFor("VF12"))
+        assertEquals("星越", CarModelNames.nameFor("FY11"))
+        assertEquals("缤越", CarModelNames.nameFor("SX11"))
+        assertEquals("博瑞", CarModelNames.nameFor("KC2A"))
+        assertEquals("领克06", CarModelNames.nameFor("BX11"))
+        assertEquals("几何C", CarModelNames.nameFor("GE13"))
+    }
+
+    @Test
+    fun onlyTheFirstFourCharactersCount() {
+        assertEquals("ICON", CarModelNames.nameFor("SX12QJ-2020"))
+        assertEquals("星瑞", CarModelNames.nameFor("FS11ABCDEF"))
     }
 
     @Test
     fun unknownCodesFallBack() {
-        assertNull(CarModelNames.nameFor("VF11"))
+        assertNull(CarModelNames.nameFor("VF13"))
+        assertNull(CarModelNames.nameFor("E01"))
+        assertNull(CarModelNames.nameFor("SX1"))
         assertNull(CarModelNames.nameFor(""))
         assertNull(CarModelNames.nameFor("  "))
         assertNull(CarModelNames.nameFor(null))

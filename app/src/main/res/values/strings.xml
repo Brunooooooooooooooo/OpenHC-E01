@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">E01Link</string>
-    <string name="home_tagline">Geely ICON 2020 · E01 车机 · HiCar 接收端</string>
+    <string name="home_tagline">E01 车机 · HiCar 接收端</string>
     <string name="home_version">版本 %1$s</string>
 
     <!-- 操作 -->
