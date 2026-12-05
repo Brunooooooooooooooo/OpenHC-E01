@@ -3,8 +3,9 @@ package io.github.gcbond.openhc.platform.model
 /**
  * 车型识别：车机固件的车型代码 → 车名。
  *
- * 代码就是系统属性 `ro.product.model`（安卓的 `Build.MODEL`），开机就能读，不用等手机连上。同一个平台装在不同车上这个代码
- * 不一样：前 4 位是车型（吉利 ICON 2020 是 `SX12QJ`、吉利星瑞 2021 是 `FS11GQJ`，后面跟的是配置后缀），所以按前 4 位认。
+ * 代码在车机固件的系统属性里，开机就能读，不用等手机连上。同一个平台装在不同车上这个代码不一样：前 4 位是车型
+ * （吉利 ICON 2020 是 `SX12QJ`、吉利星瑞 2021 是 `FS11GQJ`，后面跟的是配置后缀），所以按前 4 位认。
+ * 实车（2026-12-05）：这个代码在 `Build.DEVICE` 里；`Build.MODEL` 是 `E01`（平台名），不是车型代码。
  * 表里没有的代码返回 null，调用方照旧用安装包里的名字。
  */
 object CarModelNames {
@@ -30,6 +31,12 @@ object CarModelNames {
         if (code.length < CODE_LENGTH) return null
         return PREFIXES[code.substring(0, CODE_LENGTH)]
     }
+
+    /**
+     * 按车机固件里报的两个代码认车型：先看 `Build.DEVICE`（实车：`SX12QJ`），再看 `Build.MODEL`（实车：`E01`，不是车型代码；
+     * 有的固件可能把它当车型代码用）。都不认识返回 null。
+     */
+    fun nameForDevice(device: String?, model: String?): String? = nameFor(device) ?: nameFor(model)
 
     /** 手机上显示的车机名：认得出车型就用车名，否则用 [fallback]（安装包身份文件里的名字）。 */
     fun displayName(model: String?, fallback: String): String = nameFor(model) ?: fallback

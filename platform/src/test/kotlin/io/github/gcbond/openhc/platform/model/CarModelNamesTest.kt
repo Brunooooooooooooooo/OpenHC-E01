@@ -23,6 +23,17 @@ class CarModelNamesTest {
         assertEquals("几何C", CarModelNames.nameFor("GE13"))
     }
 
+    /** 实车（2026-12-05）：车型代码在 Build.DEVICE（SX12QJ），Build.MODEL 是平台名 E01。 */
+    @Test
+    fun theCodeIsLookedUpInDeviceFirstThenModel() {
+        assertEquals("ICON", CarModelNames.nameForDevice("SX12QJ", "E01"))
+        assertEquals("星瑞", CarModelNames.nameForDevice("FS11GQJ", "E01"))
+        assertEquals("嘉际", CarModelNames.nameForDevice(null, "VF11"))
+        assertEquals("星越", CarModelNames.nameForDevice("unknown", "FY11"))
+        assertNull(CarModelNames.nameForDevice("E01", "E01"))
+        assertNull(CarModelNames.nameForDevice(null, null))
+    }
+
     @Test
     fun onlyTheFirstFourCharactersCount() {
         assertEquals("ICON", CarModelNames.nameFor("SX12QJ-2020"))
