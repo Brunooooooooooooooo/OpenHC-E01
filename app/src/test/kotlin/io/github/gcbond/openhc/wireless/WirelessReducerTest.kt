@@ -65,6 +65,16 @@ class WirelessReducerTest {
     }
 
     @Test
+    fun scanOnlyIsFlaggedWhileTheAttemptRuns() {
+        val state = run(WirelessSignal.AttemptStarted(5, scanOnly = true), wireless(WirelessEvent.PairingReady(qr, "135790")))
+        assertTrue(state.scanOnly)
+        assertEquals(WirelessPhase.WAITING_FOR_SCAN, state.phase)
+        val after = run(WirelessSignal.AttemptFinished(WirelessEndCause.UserStop), from = state)
+        assertFalse(after.scanOnly)
+        assertFalse(run(WirelessSignal.AttemptStarted(6)).scanOnly)
+    }
+
+    @Test
     fun bluetoothStepsUntilThePhoneJoins() {
         var state = run(*untilScan, wireless(WirelessEvent.PhoneBluetoothConnected("02:66:77:88:99:AA")))
         assertEquals(WirelessPhase.CONNECTING, state.phase)

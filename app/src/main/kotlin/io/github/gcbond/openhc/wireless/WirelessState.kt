@@ -138,6 +138,8 @@ sealed class WirelessSignal {
         val autoReconnect: Boolean = false,
         /** 这次手机加入的是车机建的 WiFi 直连组，不是热点（设置里「无线方式」选了直连）。 */
         val direct: Boolean = false,
+        /** E01「扫码连接」：只开蓝牙监听等手机扫码，不拨号、不发广播（见 [WirelessUiState.scanOnly]）。 */
+        val scanOnly: Boolean = false,
     ) : WirelessSignal()
 
     /** 开始不了（条件不满足），回到空闲。 */
@@ -199,6 +201,11 @@ data class WirelessUiState(
     val phoneConnected: Boolean = false,
     /** 这次连接手机加入的是车机建的 WiFi 直连组（不是热点）：WiFi 那几步的说法跟着变。只在连接进行中有意义。 */
     val direct: Boolean = false,
+    /**
+     * E01「扫码连接」：只等手机扫二维码连入，不拨号、不发广播，二维码亮 90 秒。只在连接进行中有意义，文案按它改
+     * （「开始」在这台车上是「车机去拨手机」，手机不是扫码进来的）。
+     */
+    val scanOnly: Boolean = false,
 ) {
     /** 回控已就绪且手机接受触摸。 */
     val inputReady: Boolean get() = projection.inputReady
@@ -233,6 +240,7 @@ object WirelessReducer {
             projection = ConnectionReducer.reduce(ConnectionUiState(), ConnectionSignal.AttemptStarted(signal.attempt)),
             autoReconnect = signal.autoReconnect,
             direct = signal.direct,
+            scanOnly = signal.scanOnly,
             // 自动回到等待时留着上一次的结束原因，看得出刚才为什么断了。
             notice = if (signal.autoReconnect) state.notice else null,
         )
