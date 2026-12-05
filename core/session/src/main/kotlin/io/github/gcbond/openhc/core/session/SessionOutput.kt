@@ -214,6 +214,19 @@ sealed class SessionEvent : SessionOutput {
         override fun toString() = "MediaInfoChanged(${info.title} / ${info.by} / ${info.album ?: "-"} ${info.elapsedSeconds ?: "?"}/${info.totalSeconds ?: "?"}s 状态 ${info.status ?: "?"})"
     }
 
+    /** 车机把品牌图标（车辆数据 502）回给了手机，[size] 是字节数。应用层拿它判断「回完车标手机还理不理车机」。 */
+    class BrandIconReplied(val size: Int) : SessionEvent() {
+        override fun toString() = "BrandIconReplied($size 字节)"
+    }
+
+    /**
+     * 手机回应了音频元数据授权请求（车辆数据 514 的应答），[answer] 是手机回的原文。
+     * 这是「手机收得到车机发的设备数据」的凭据：回过车标之后一直等不到它，说明手机已经收不到车机发的东西了。
+     */
+    class MetadataAuthAnswered(val answer: String) : SessionEvent() {
+        override fun toString() = "MetadataAuthAnswered($answer)"
+    }
+
     /** 不影响会话继续的信息：各层没处理的消息、被丢弃的数据、被忽略的请求等。[message] 可以直接写日志。 */
     class Diagnostic(val layer: SessionLayer, val message: String) : SessionEvent() {
         override fun toString() = "Diagnostic($layer: $message)"

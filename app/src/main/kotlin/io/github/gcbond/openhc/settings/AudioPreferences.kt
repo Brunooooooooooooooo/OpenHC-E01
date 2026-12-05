@@ -167,7 +167,9 @@ class AudioPreferences(context: Context) {
         private const val KEY_ENABLED = "enabled"
         private const val KEY_CODEC = "debug_codec"
         private const val KEY_TRANSPORT = "debug_transport"
-        private const val KEY_UDP_PHONES = "udp_phones"
+        /** 键名带 `_v2`：0.2.46 起把车主这台手机（鸿蒙 NEXT 15.2.0.255）记成了「要用 UDP」，每次连接先走 UDP、没声，
+         *  换键名把老记录全部作废，回到每次连接先试 TCP（这台车实车一直是 TCP 出声）。 */
+        private const val KEY_UDP_PHONES = "udp_phones_v2"
         private const val MAX_UDP_PHONES = 32
         private const val KEY_MULTI_BUS = "debug_multi_bus"
         private const val KEY_DELAY = "delay_millis"

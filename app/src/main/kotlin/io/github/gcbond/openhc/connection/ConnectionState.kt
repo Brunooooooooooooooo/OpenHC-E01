@@ -311,6 +311,9 @@ object ConnectionReducer {
             is SessionEvent.Diagnostic -> state
             // 曲目信息只进日志（仪表音乐卡片的数据源），连接状态不变。
             is SessionEvent.MediaInfoChanged -> state
+            // 回过车标 / 手机回了 514 的授权应答：只给调度层的「回车标后 9 秒检查」用，连接状态不变。
+            is SessionEvent.BrandIconReplied -> state
+            is SessionEvent.MetadataAuthAnswered -> state
             // 回车机桌面由界面层处理（CarHome）；这里只记下「手机暂停了投屏」，投屏页据此给出说明和出口。
             SessionEvent.ProjectionPaused -> state.copy(phonePausedProjection = true)
             is SessionEvent.Ended -> stopping(state)

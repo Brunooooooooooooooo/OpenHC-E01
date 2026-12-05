@@ -145,8 +145,16 @@ internal object DeviceRecords {
     const val MARKER = 0x24
     const val HEADER_BYTES = 11
 
-    /** 发送时数据的上限：加密后整帧 `IV(16) + 记录头(11) + 数据` 不能超过两字节长度。 */
-    const val MAX_SEND_DATA = ControlFrames.MAX_PAYLOAD - AesCtr.IV_BYTES - HEADER_BYTES
+    /**
+     * 发送时一条控制帧（加密后的整帧）的上限。两字节长度放到 65535，但手机那边收不了那么大的帧：
+     * 2026-12-04/05 实车（鸿蒙 NEXT 15.2.0.255）：车机回了一条 5269 字节的品牌图标之后，整次连接里手机收不到车机发的任何设备数据
+     * （514 三次没回、声音的 SETUP 也不回，音乐、导航全没声）；不回车标的 0.2.38 上同样的 514 是 140 毫秒就回、声音正常。手机自己往控制连接上送声音时
+     * 一帧也不超过约 1400 字节。没条件逐个试出真实上限，这里按 1024 算，留足余量。
+     */
+    const val MAX_SEND_FRAME = 1024
+
+    /** 发送时数据的上限：加密后整帧 `IV(16) + 记录头(11) + 数据` 不能超过 [MAX_SEND_FRAME]。 */
+    const val MAX_SEND_DATA = MAX_SEND_FRAME - AesCtr.IV_BYTES - HEADER_BYTES
 
     fun isRecord(payload: ByteArray): Boolean = payload.isNotEmpty() && payload[0].toInt() == MARKER
 

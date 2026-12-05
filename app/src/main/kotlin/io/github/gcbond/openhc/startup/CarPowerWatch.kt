@@ -38,10 +38,14 @@ internal object CarPowerWatch {
     /** MTK 的 IPO 关机（这台车的关机流程）会先发这条广播。 */
     private const val ACTION_SHUTDOWN_IPO = "android.intent.action.ACTION_SHUTDOWN_IPO"
 
+    /** 车机熄火（ACC OFF）时车机系统（嘉际固件 `AlfusPowerService`）发的有序广播；这一步安卓侧不灭屏也不关机，开主驾车门才走关机流程。 */
+    private const val ACTION_POWER_OFF = "android.intent.action.POWER_OFF"
+    private const val EXTRA_POWER_FLAG = "android.intent.extra.c3_power_flag"
+
     @Volatile
     private var screenOffAt = 0L
 
-    /** 应用启动时装一次：注册熄屏 / 亮屏 / 关机广播，起巡检线程。 */
+    /** 应用启动时装一次：注册熄火 / 熄屏 / 亮屏 / 关机广播，起巡检线程。 */
     fun install(app: OpenHcApp) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -57,6 +61,12 @@ internal object CarPowerWatch {
                         val slept = if (off == 0L) "" else "（熄了 ${(System.currentTimeMillis() - off) / 1000} 秒）"
                         Log.i(TAG, "车机亮屏$slept：${describe(context as OpenHcApp)}")
                     }
+                    // 只记一行，不收起来：这台车 ACC OFF 后车机全醒（本应用照常运行），开主驾车门才关机灭屏。有了这一行，
+                    // 导出的日志里就有「ACC 关 → 关机请求 → 灭屏」三个时间点，能回答「本应用有没有拖住车机关机」。
+                    ACTION_POWER_OFF -> Log.i(
+                        TAG,
+                        "车机 ACC 关（模式=${intent.extras?.get(EXTRA_POWER_FLAG)}）：${describe(context as OpenHcApp)}；开主驾车门后车机才关机灭屏",
+                    )
                     Intent.ACTION_SHUTDOWN, ACTION_SHUTDOWN_IPO -> {
                         Log.i(TAG, "车机关机（${intent.action}）：${describe(context as OpenHcApp)}")
                         dormant(app, "车机关机")
@@ -66,6 +76,7 @@ internal object CarPowerWatch {
         }
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(ACTION_POWER_OFF)
             addAction(Intent.ACTION_SHUTDOWN)
             addAction(ACTION_SHUTDOWN_IPO)
         }

@@ -361,7 +361,9 @@ class ControlSessionTest {
         assertFailsWith<IllegalStateException> { session.sendDeviceData(1, 546, "{}".toByteArray()) }
         val (encrypted, _) = encryptedSession()
         val frame = encrypted.sendDeviceData(1, 546, ByteArray(DeviceRecords.MAX_SEND_DATA)).only<DmsdpAction.Send>().bytes
-        assertEquals(3 + 0xFFFF, frame.size)
+        // 整帧 = 控制帧头(3) + 加密后的记录（IV + 记录头 + 数据），刚好压在 MAX_SEND_FRAME 上（手机收不了更大的帧）。
+        assertEquals(3 + DeviceRecords.MAX_SEND_FRAME, frame.size)
+        assertEquals(1024, DeviceRecords.MAX_SEND_FRAME)
         val record = DeviceRecords.parseAll(phone.openControlFrame(frame)).single()
         assertEquals(1L, record.module)
         assertEquals(546, record.type)

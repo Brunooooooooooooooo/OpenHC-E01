@@ -634,6 +634,12 @@ class ReceiverSession internal constructor(
                     diag(SessionLayer.DMSDP, o.toString(), out)
                     o.metadata?.let { out.add(SessionEvent.MediaInfoChanged(it, String(o.data, Charsets.UTF_8))) }
                 }
+                // 车标回传、514 的应答：应用层靠这两条判断回完车标手机还收不收得到车机发的设备数据。
+                is DmsdpEvent.BrandIconReplied -> {
+                    diag(SessionLayer.DMSDP, o.toString(), out)
+                    out.add(SessionEvent.BrandIconReplied(o.size))
+                }
+                is DmsdpEvent.MetadataAuthReply -> out.add(SessionEvent.MetadataAuthAnswered(String(o.data, Charsets.UTF_8)))
                 is DmsdpEvent -> diag(SessionLayer.DMSDP, o.toString(), out)
             }
         }

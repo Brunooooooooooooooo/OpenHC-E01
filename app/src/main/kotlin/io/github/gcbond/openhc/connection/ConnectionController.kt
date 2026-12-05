@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.AppIntents
 import io.github.gcbond.openhc.IdentityLoader
@@ -217,17 +218,52 @@ class ConnectionController(context: Context) {
         requestMetadata(current, "诊断页")
     }
 
-    /** 诊断页：把车标再给手机发一次（车辆数据 502，投屏中才发得出去）。 */
+    /**
+     * 诊断页：把车标再给手机发一次（车辆数据 502，投屏中才发得出去）。发完马上再要一次 514 探一下：
+     * 手机 7 秒内不回授权应答，就当它收不到车机发的设备数据了，车标自动改回「不回」（见 [scheduleBrandIconCheck]）。
+     */
     fun sendBrandIcon(data: ByteArray) {
         val current = attempt ?: return
-        current.runner.submit { current.session.sendCarData(BrandIcon.TYPE_BRAND_ICON, data) }
+        post {
+            if (attempt !== current || current.finished) return@post
+            current.brandIconBytes = data.size
+            current.metadataAnswered = false
+            current.runner.submit { current.session.sendCarData(BrandIcon.TYPE_BRAND_ICON, data) }
+            requestMetadata(current, "诊断页发完车标，探一下手机还理不理车机")
+            current.brandIconCheckScheduled = false
+            scheduleBrandIconCheck(current, BRAND_ICON_PROBE_MS)
+        }
     }
 
-    /** 向手机请求音频元数据授权（514）：带上 `RequestCaller`（车型编号）。 */
+    /**
+     * 回过车标之后过 [delayMs] 看手机回没回 514 的授权应答（没回车标时什么都不做）。2026-12-04/05 实车：回了一张 5239 字节的
+     * 车标之后，整次连接手机收不到车机发的任何设备数据（514 不回、声音的 SETUP 不回，音乐导航全没声），所以回完车标必须查
+     * （0.2.39 给 514 加的 `RequestCaller` 是另一个嫌疑，0.2.50 已经去掉；以后再动车标，就靠这个检查把它自己揪出来）。
+     * 没回就把车标自动改回「不回」（下次连接生效）并提示；这次连接里车机 → 手机的声音等消息可能已经不通，要重连。
+     */
+    private fun scheduleBrandIconCheck(current: Attempt, delayMs: Long) {
+        if (current.brandIconCheckScheduled) return
+        current.brandIconCheckScheduled = true
+        handler.postDelayed({
+            if (attempt !== current || current.finished || current.tearingDown) return@postDelayed
+            if (current.brandIconBytes == 0 || current.metadataAnswered) return@postDelayed
+            if (BrandIcon.giveUp(app, current.brandIconBytes, "，${delayMs / 1000} 秒内手机没回 514 的授权应答")) {
+                mainHandler.post {
+                    Toast.makeText(app, "回车标后手机不理车机了：车标已改回「不回」，这次连接要重连才有声音", Toast.LENGTH_LONG).show()
+                }
+            }
+        }, delayMs)
+    }
+
+    /**
+     * 向手机请求音频元数据授权（514）：`{"RequestAAData":7}`，和 12-04 早上实车 140 毫秒就回的 0.2.38 一字不差。
+     * 0.2.39 加过 `RequestCaller`（车型编号），0.2.40 起回车标，从那以后手机再没回过 514——这两个改动哪个是原因在车上分不开，
+     * 两个都退回最后正常的样子。
+     */
     private fun requestMetadata(current: Attempt, why: String) {
-        val caller = current.identity.host.fullModel
-        current.runner.submit { current.session.requestAudioMetadata(caller) }
-        Log.i(TAG, "[${current.id}] $why，向手机请求音频元数据授权（514 RequestAAData=7，RequestCaller=$caller）；手机可能弹授权确认")
+        current.metadataAskedAt = System.currentTimeMillis()
+        current.runner.submit { current.session.requestAudioMetadata() }
+        Log.i(TAG, "[${current.id}] $why，向手机请求音频元数据授权（514 RequestAAData=7）；手机可能弹授权确认")
     }
 
     /**
@@ -494,6 +530,18 @@ class ConnectionController(context: Context) {
 
         /** 这次连接里向手机要过音频元数据授权没有（投屏一开始要一次）。 */
         var mediaRequested = false
+
+        /** 这次连接里回给手机的品牌图标字节数（0 = 没回过）。 */
+        var brandIconBytes = 0
+
+        /** 手机回过 514 的授权应答：回过车标之后靠它判断手机还收得到车机发的设备数据。 */
+        var metadataAnswered = false
+
+        /** 最近一次发 514 的时刻（手机回了就报隔了多少毫秒）。 */
+        var metadataAskedAt = 0L
+
+        /** 回完车标后的检查排上没有（一次连接里排一次；诊断页手动重发车标会重新排）。 */
+        var brandIconCheckScheduled = false
     }
 
     /** 视频回调的转接：解码器要等协商出参数才建，建好前到的帧丢掉（第一帧总在 PLAY 之后）。 */
@@ -576,12 +624,32 @@ class ConnectionController(context: Context) {
                     // 和 OpenHC-4.4 一样；已经在推就不补。
                     for (delay in METADATA_RETRY_DELAYS_MS) {
                         handler.postDelayed({
-                            if (attempt === current && !current.finished && !current.metadataReceived) requestMetadata(current, "手机回了授权却没推曲目，补发")
+                            if (attempt === current && !current.finished && !current.metadataReceived) {
+                                requestMetadata(
+                                    current,
+                                    if (current.metadataAnswered) "手机回了授权却没推曲目，补发" else "手机没回授权，再要一次",
+                                )
+                            }
                         }, delay)
                     }
                     // 投屏中定时把诊断报告传到 OSS（准实时，不用 U 盘）。
                     io.github.gcbond.openhc.diagnostics.OssUpload.onProjectionStarted(app)
                 }
+            }
+            // 手机回过车标（502）：投屏已经开始就再要一次 514 当探针，过 9 秒手机还不回授权应答，车标自动改回「不回」。
+            is SessionEvent.BrandIconReplied -> {
+                current.brandIconBytes = event.size
+                if (current.mediaRequested) {
+                    current.metadataAnswered = false
+                    requestMetadata(current, "回完车标，探一下手机还理不理车机")
+                }
+                current.brandIconCheckScheduled = false
+                scheduleBrandIconCheck(current, BRAND_ICON_CHECK_MS)
+            }
+            is SessionEvent.MetadataAuthAnswered -> {
+                current.metadataAnswered = true
+                val ms = if (current.metadataAskedAt == 0L) -1L else System.currentTimeMillis() - current.metadataAskedAt
+                Log.i(TAG, "[${current.id}] 手机回了 514 的授权应答（${ms} 毫秒后）：${event.answer}")
             }
             // 曲目信息 → 仪表音乐卡片（设置里关着就只记日志）。
             is SessionEvent.MediaInfoChanged -> {
@@ -1073,6 +1141,12 @@ class ConnectionController(context: Context) {
 
         /** 514 的补发节奏：手机回了授权却没推曲目时隔 2 秒、5 秒各补一次。 */
         private val METADATA_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L)
+        /** 回过车标之后过这么久看手机回没回 514 的授权应答（投屏开始后手机来要车标的那一次）。 */
+        private const val BRAND_ICON_CHECK_MS = 9_000L
+
+        /** 诊断页手动重发车标之后的检查时间。 */
+        private const val BRAND_ICON_PROBE_MS = 7_000L
+
         private const val GATE_POLL_MS = 500L
         private const val WATCH_SLICE_MS = 60_000L
 

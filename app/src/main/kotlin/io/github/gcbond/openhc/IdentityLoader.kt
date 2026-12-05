@@ -33,7 +33,7 @@ object IdentityLoader {
     fun load(context: Context): Result {
         val resolved = IdentityResolution.resolve(readBundled(context))
         val assets = (resolved as? Result.Loaded)?.assets ?: return resolved
-        val name = CarModelNames.displayName(Build.MODEL, assets.host.deviceName)
+        val name = CarModelNames.nameForDevice(Build.DEVICE, Build.MODEL) ?: assets.host.deviceName
         return if (name == assets.host.deviceName) resolved else Result.Loaded(assets.withHost(assets.host.withName(name)))
     }
 

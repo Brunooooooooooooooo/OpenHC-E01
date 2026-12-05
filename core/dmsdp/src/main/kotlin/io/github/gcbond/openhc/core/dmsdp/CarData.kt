@@ -29,6 +29,12 @@ object CarData {
     const val TYPE_BRAND_ICON = 502
 
     /**
+     * 品牌图标（一条设备记录）最多多少字节。再大手机收不了：2026-12-04 实车一张 5239 字节的图标回过去之后，
+     * 整次连接手机都收不到车机发的设备数据（514、声音的 SETUP 全没回应）。应用层给的图超过它就不要回。
+     */
+    const val MAX_BRAND_ICON_BYTES: Int = DeviceRecords.MAX_SEND_DATA
+
+    /**
      * 515 / 517 的确认（车机 → 手机，同一条 type 回）：华为要求车机逐条确认，`RespCode` 100000 表示成功；
      * 不回的话手机后续不再推送（OpenHC-4.4 在 ECARX 车机上跑通的做法，2026-12-03 对照后补上）。
      */
