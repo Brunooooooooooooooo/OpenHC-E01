@@ -99,6 +99,18 @@ internal class AudioOutput(
     /** 焦点决定的各用途音量（新建的播放器也照这个设）。 */
     private val volumes = EnumMap<AudioUsage, Float>(AudioUsage::class.java)
 
+    /** 这次连接里见过音乐那一路（第 [AudioBus.MUSIC] 路）的包：手机在分流，「媒体」里别的路号的就不是音乐。 */
+    private var musicLaneSeen = false
+
+    /**
+     * 焦点给的音量要不要落到这一路上：不要的只有一种——手机分流之后，用途「媒体」但不是第 [AudioBus.MUSIC] 路的那一路。
+     * 2026-12-05 实车（鸿蒙 NEXT）：小艺的声音挂在一个没见过的源号上（「媒体（源 1512）」），用途算媒体；小艺一说话，
+     * 焦点按「语音助手在用」把媒体压到三成，把小艺自己也压小了（车主：小艺声很小，调大车机音量音乐又太吵）。
+     * 没看出手机分流（没见过第 8 路）时一律照旧，免得不分流的手机上音乐不压。
+     */
+    private fun isDucked(stream: Stream): Boolean =
+        stream.usage != AudioUsage.MEDIA || !musicLaneSeen || AudioBus.ofLane(stream.key.lane) == AudioBus.MUSIC
+
     /** 最近一次收到控制连接上的声音的时间（elapsedRealtime）；在 [lock] 里读写。 */
     private var lastControlAudioAt = Long.MIN_VALUE / 2
     private var focus: AudioFocusController? = null
@@ -278,7 +290,10 @@ internal class AudioOutput(
         override fun onVolume(usage: AudioUsage, volume: Float) {
             synchronized(lock) {
                 volumes[usage] = volume
-                for (stream in streams.values) if (stream.usage == usage) stream.player.setVolume(volume)
+                for (stream in streams.values) {
+                    if (stream.usage != usage || !isDucked(stream)) continue
+                    stream.player.setVolume(volume)
+                }
             }
         }
 
@@ -430,7 +445,11 @@ internal class AudioOutput(
         val stream = Stream(key, usage)
         val cushioned = wireless && (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION)
         stream.player = AudioPlayer(format, stream, e01Tuning(if (cushioned) tuning.withCushion(WIRELESS_CUSHION_MILLIS) else tuning, usage), usage)
-        volumes[usage]?.let { stream.player.setVolume(it) }
+        if (usage == AudioUsage.MEDIA && AudioBus.ofLane(stream.key.lane) == AudioBus.MUSIC) musicLaneSeen = true
+        if (usage == AudioUsage.MEDIA && musicLaneSeen && !isDucked(stream)) {
+            Log.i(TAG, "[$attemptId] ${stream.label()}不是音乐那一路（音乐在第 ${AudioBus.MUSIC} 路），压低音乐时它不跟着压")
+        }
+        volumes[usage]?.let { if (isDucked(stream)) stream.player.setVolume(it) }
         streams[key] = stream
         Log.i(
             TAG,
