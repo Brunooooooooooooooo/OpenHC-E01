@@ -58,12 +58,20 @@ class NearbySession(
     private val handshakeTimeoutMillis: Long = HANDSHAKE_TIMEOUT_MILLIS,
     /** 车机是发起方时开头两帧最多重发几次，默认 [OPENING_MAX_RESENDS]；要在握手时限前一直重发就传足够大的数。 */
     private val openingMaxResends: Int = OPENING_MAX_RESENDS,
+    /**
+     * 车机是发起方时，开头 [OPENING_FAST_WINDOW_MILLIS] 里开头两帧按这个间隔（毫秒）密集重发（不计入 [openingMaxResends]）；
+     * null 表示不密集重发。
+     * 2026-12-06 星瑞实车（车机侧蓝牙组件代拨）：组件握手后 1.5 秒应用就把开头两帧写了出去，可组件 3.7 秒才真正连上手机，
+     * 那两帧掉在空档里；2.5 秒后的第一遍重发还没到，手机连上 200 毫秒没等到车机的第一句话就断了。
+     */
+    private val openingFastResendMillis: Long? = null,
 ) {
     init {
         require(link != NearbyLink.USB || !initiator) { "有线控制通道上车机只当应答方" }
         require(link != NearbyLink.WIFI || initiator) { "WiFi 控制通道上车机总是发起方" }
         require(handshakeTimeoutMillis > 0) { "握手时限必须为正" }
         require(openingMaxResends >= 0) { "重发次数不能为负" }
+        require(openingFastResendMillis == null || openingFastResendMillis > 0) { "重发间隔必须为正" }
     }
 
     private val identity = NearbyIdentity(host, bluetoothAddress)
@@ -88,6 +96,9 @@ class NearbySession(
     private var openingRequest: ByteArray? = null
     private var resendAt: Long? = null
     private var resends = 0
+
+    /** 开头两帧第一次发出的时刻（单调时钟毫秒），密集重发的窗口从它算。 */
+    private var openingStartedAt = 0L
 
     /** 本端发出的帧是否加密，由对端的加密开关（tag 5 / 6）决定。 */
     private var encrypted = false
@@ -129,7 +140,8 @@ class NearbySession(
                 .tlv(ChannelManagement.TAG_ENCRYPTION_REQUEST, ENCRYPTION_ON)
                 .toByteArray()
             openingRequest = request
-            resendAt = nowMillis + OPENING_RESEND_MILLIS
+            openingStartedAt = nowMillis
+            resendAt = nowMillis + resendDelayMillis(nowMillis)
             send(ChannelManagement.OUTER_TYPE, request, out)
         }
         return out
@@ -167,8 +179,9 @@ class NearbySession(
                 val out = ArrayList<NearbyAction>(2)
                 openingConnectId?.let { send(ChannelManagement.OUTER_TYPE, it, out) }
                 openingRequest?.let { send(ChannelManagement.OUTER_TYPE, it, out) }
-                resends++
-                resendAt = if (resends < openingMaxResends) nowMillis + OPENING_RESEND_MILLIS else null
+                // 开头的密集重发不计入 [openingMaxResends]：窗口过了接着按 2.5 秒一遍、数着次数。
+                if (!inFastResendWindow(nowMillis)) resends++
+                resendAt = if (inFastResendWindow(nowMillis) || resends < openingMaxResends) nowMillis + resendDelayMillis(nowMillis) else null
                 return out
             }
         }
@@ -179,6 +192,12 @@ class NearbySession(
         decoder.clear()
         return listOf(NearbyEvent.HandshakeTimedOut)
     }
+
+    private fun inFastResendWindow(nowMillis: Long): Boolean =
+        openingFastResendMillis != null && nowMillis - openingStartedAt < OPENING_FAST_WINDOW_MILLIS
+
+    private fun resendDelayMillis(nowMillis: Long): Long =
+        if (inFastResendWindow(nowMillis)) openingFastResendMillis!! else OPENING_RESEND_MILLIS
 
     /**
      * 接受建 socket 请求：调用方已经在 [port] 上开好 TCP 监听。
@@ -576,6 +595,9 @@ class NearbySession(
 
         /** E01 适配：车机是发起方时开头两帧的重发间隔与默认最多重发次数（见 [start]）。 */
         const val OPENING_RESEND_MILLIS = 2_500L
+
+    /** 开头两帧密集重发的窗口：开头这么久之内按 [openingFastResendMillis] 的间隔重发（星瑞实测组件 3.7 秒才连上，留到 6 秒）。 */
+    const val OPENING_FAST_WINDOW_MILLIS = 6_000L
         const val OPENING_MAX_RESENDS = 3
 
         /**

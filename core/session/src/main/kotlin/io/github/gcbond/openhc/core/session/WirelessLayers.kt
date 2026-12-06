@@ -89,6 +89,7 @@ internal class ProductionWirelessLayers(
             NearbyLink.BLUETOOTH, initiator,
             handshakeTimeoutMillis = config.timeouts.bluetoothHandshakeMillis,
             openingMaxResends = config.timeouts.bluetoothOpeningMaxResends,
+            openingFastResendMillis = config.timeouts.bluetoothOpeningFastResendMillis,
         ),
     )
 

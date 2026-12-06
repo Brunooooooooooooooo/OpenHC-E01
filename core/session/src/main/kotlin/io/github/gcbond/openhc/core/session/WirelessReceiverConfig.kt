@@ -135,6 +135,12 @@ class WirelessTimeouts(
     val bluetoothHandshakeMillis: Long = NearbySession.HANDSHAKE_TIMEOUT_MILLIS,
     /** 车机当发起方时开头两帧每 2.5 秒重发一次，最多这么多次；要一直重发到时限就传足够大的数。 */
     val bluetoothOpeningMaxResends: Int = NearbySession.OPENING_MAX_RESENDS,
+    /**
+     * 车机当发起方时，开头 6 秒里开头两帧按这个间隔（毫秒）密集重发；null 不密集重发。
+     * E01 适配：车机侧蓝牙组件代拨时，它真正连上手机比应用写第一帧晚好几秒（星瑞实测 3.7 秒），那之前写出去的都被丢掉，
+     * 手机连上后两百毫秒等不到车机的第一句话就断。
+     */
+    val bluetoothOpeningFastResendMillis: Long? = null,
 ) {
     init {
         require(
@@ -145,5 +151,6 @@ class WirelessTimeouts(
         }
         require(bluetoothHandshakeMillis > 0) { "超时必须为正" }
         require(bluetoothOpeningMaxResends >= 0) { "重发次数不能为负" }
+        require(bluetoothOpeningFastResendMillis == null || bluetoothOpeningFastResendMillis > 0) { "重发间隔必须为正" }
     }
 }

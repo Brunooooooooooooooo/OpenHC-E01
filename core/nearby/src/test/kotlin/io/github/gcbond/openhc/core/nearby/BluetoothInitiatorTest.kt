@@ -195,6 +195,56 @@ class BluetoothInitiatorTest {
         assertEquals(listOf("HandshakeTimedOut"), s.onTick(10_000L).map { it::class.simpleName }, "10 秒还没握上手就超时")
     }
 
+    /**
+     * 2026-12-06 星瑞实车：蓝牙组件代拨时 3.7 秒才真正连上手机，开头两帧早写了就掉在空档里。
+     * 头 6 秒每 200 毫秒密集重发一遍，密集的不计入次数；窗口过了接着 2.5 秒一遍；中途手机回音照常握上手。
+     */
+    @Test
+    fun fastResendsCoverTheFirstSecondsThenFallBackToSlowOnes() {
+        val s = NearbySession(
+            Vectors.HOST_1, Vectors.KEYS_16, Vectors.BT_1, FixedSecureRandom(hex("00005ba0"), Vectors.SEED_A),
+            NearbyLink.BLUETOOTH, initiator = true, handshakeTimeoutMillis = 30_000L, openingMaxResends = 11,
+            openingFastResendMillis = 200L,
+        )
+        s.start(0L)
+        assertEquals(200L, s.nextTickAtMillis)
+        val times = ArrayList<Long>()
+        while (true) {
+            val due = s.nextTickAtMillis ?: break
+            val actions = s.onTick(due)
+            if (actions.singleOrNull() is NearbyEvent.HandshakeTimedOut) break
+            assertEquals(2, actions.size, "每次重发开头两帧")
+            times += due
+        }
+        // 200 毫秒一遍：200, 400, …, 5800（共 29 遍密集的）；6000 那一遍已出窗口，按 2.5 秒接着排：6000, 8500, …
+        assertEquals((1..29).map { it * 200L }, times.take(29))
+        assertEquals(6_000L, times[29], "窗口过了接着 2.5 秒一遍")
+        assertEquals(29 + 10, times.size, "密集的不计入次数；之后的从 6000 排到 28500，下一遍 31000 已过时限")
+        assertEquals(6_000L + 9 * 2_500L, times.last())
+        assertNull(s.nextTickAtMillis)
+        // 手机在 3.7 秒那一刻回音（星瑞实车的时间）：握手完成，不再重发。
+        val late = NearbySession(
+            Vectors.HOST_1, Vectors.KEYS_16, Vectors.BT_1, FixedSecureRandom(hex("00005ba0"), Vectors.SEED_A, Vectors.SEED_B),
+            NearbyLink.BLUETOOTH, initiator = true, handshakeTimeoutMillis = 30_000L, openingMaxResends = 11,
+            openingFastResendMillis = 200L,
+        )
+        late.start(0L)
+        var t = 200L
+        while (t < 3_600L) {
+            late.onTick(t)
+            t += 200L
+        }
+        assertTrue(late.feed(phoneHandshakeReply(Vectors.SEED_C)).single() is NearbyEvent.HandshakeCompleted)
+        assertNull(late.nextTickAtMillis)
+        assertFailsWith<IllegalArgumentException>("重发间隔必须为正") {
+            NearbySession(Vectors.HOST_1, Vectors.KEYS_16, Vectors.BT_1, FixedSecureRandom(hex("00005ba0"), Vectors.SEED_A), NearbyLink.BLUETOOTH, initiator = true, openingFastResendMillis = 0L)
+        }
+        // 不传就完全是老样子：2.5 秒一遍。
+        val plain = session(FixedSecureRandom(hex("00005ba0"), Vectors.SEED_A, Vectors.SEED_B))
+        plain.start(0L)
+        assertEquals(2_500L, plain.nextTickAtMillis)
+    }
+
     /** E01 蓝牙组件代拨：调用方把时限放宽到 30 秒、一直重发到时限前，中途手机的回音照常能握上手。 */
     @Test
     fun longerHandshakeWindowResendsUntilJustBeforeDeadline() {
