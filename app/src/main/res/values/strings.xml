@@ -58,7 +58,7 @@
     <string name="hint_projecting_waiting_frame">%1$d×%2$d · %3$d fps，等待第一帧画面…</string>
     <string name="hint_projecting_no_touch">%1$d×%2$d · %3$d fps。这次手机没有开放触摸，只能看画面。</string>
     <string name="hint_stopping">正在断开连接，请稍候…</string>
-    <string name="hint_replug_unplug">这次插入已经用过，手机不会再响应车机。请拔掉数据线，等 5 秒以上再插回。</string>
+    <string name="hint_replug_unplug">这次插入已经用过，手机不会再响应车机。请拔掉数据线，等 5 秒以上再插回；或者点「开始」，由车机替你拔插一次。</string>
     <string name="hint_replug_wait">已拔下。再等几秒后插回，就会自动连接。</string>
 
     <!-- 提示与错误 -->

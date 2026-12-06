@@ -95,6 +95,17 @@ class MicCapture(
             false -> "没开成"
         }
 
+        /**
+         * 实测的交出速率：2026-12-06 实车（E01，VOICE_COMMUNICATION 16000Hz）每秒交出 100 块（正常 50），微信语音消息
+         * 快一倍、被切成碎片，语音助手开头几个字认不出。[nominalRate] 是向系统要的采样率，[frames] 是 [elapsedNanos] 里读到的帧数。
+         */
+        class Rate(val nominalRate: Int, val frames: Long, val elapsedNanos: Long, val effectiveRate: Int) : Event() {
+            val ratio: Double get() = frames * 1e9 / (elapsedNanos * nominalRate)
+            override fun toString() =
+                "麦克风实测：标称 ${nominalRate}Hz，${elapsedNanos / 1_000_000} 毫秒读到 $frames 帧（${"%.2f".format(java.util.Locale.US, ratio)} 倍）" +
+                    if (effectiveRate == nominalRate) "，速率正常，不重采样" else "，实际按 ${effectiveRate}Hz 交出：重采样成手机要的采样率"
+        }
+
         internal fun describePeak(peak: Int): String =
             if (peak == 0) "0（全是静音）" else "$peak（${"%.1f".format(java.util.Locale.ROOT, 20 * Math.log10(peak / 32768.0))} dBFS）"
     }
@@ -233,11 +244,16 @@ class MicCapture(
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val inputFrames = captureRate / CHUNKS_PER_SECOND
         val input = ShortArray(inputFrames)
-        val resampler = if (captureRate != format.sampleRate) PcmResampler(captureRate, format.sampleRate) else null
-        val converted = ShortArray(resampler?.maxOutputFrames(inputFrames) ?: inputFrames)
+        // 2026-12-06 实车（E01）：按 16000Hz 开的 AudioRecord 每秒交出 32000 帧（车机音频那层按 2 倍速给）。
+        // 每段开头先量 [MEASURE_MILLIS]：交出速率是标称的 2 倍就把它当成 2 倍采样率重采样（每两个采样取一个半）。
+        // 这个进程里量到过一次 2 倍，后面的段一上来就按 2 倍处理，不再等。
+        var factor = rateFactor
+        var effectiveRate = captureRate * factor
+        var resampler: PcmResampler? = if (effectiveRate != format.sampleRate) PcmResampler(effectiveRate, format.sampleRate) else null
+        var converted = ShortArray(resampler?.maxOutputFrames(inputFrames) ?: inputFrames)
         val chunkFrames = format.chunkFrames
         // 重采样后每次产出的帧数不固定，攒够 20ms 再交出。
-        val pending = ShortArray(chunkFrames + converted.size)
+        val pending = ShortArray(chunkFrames + inputFrames + 2)
         var pendingFrames = 0
         val out = ByteArray(format.chunkBytes)
         var chunks = 0L
@@ -248,20 +264,9 @@ class MicCapture(
         var windowChunks = 0L
         var windowPeak = 0
         var windowSilent = 0L
-        while (running) {
-            val n = rec.read(input, 0, inputFrames)
-            if (n < 0) {
-                // close() 先 stop() 再等线程：被 stop 叫醒的 read 回 -3，那不是出错（2026-11-29 实车：上一段的 -3 报到了
-                // 刚开的新一段头上，新一段被当成采集出错关掉了）。
-                if (!running) break
-                readErrors++
-                if (readErrors <= MAX_READ_ERROR_EVENTS) listener.onEvent(Event.ReadFailed(n))
-                if (n == AudioRecord.ERROR_INVALID_OPERATION || n == ERROR_DEAD_OBJECT) break
-                Thread.sleep(READ_ERROR_PAUSE_MILLIS)
-                continue
-            }
-            if (n == 0) continue
-            val produced = resampler?.process(input, n, converted) ?: n
+
+        fun accept(count: Int) {
+            val produced = resampler?.process(input, count, converted) ?: count
             System.arraycopy(if (resampler != null) converted else input, 0, pending, pendingFrames, produced)
             pendingFrames += produced
             while (pendingFrames >= chunkFrames) {
@@ -291,6 +296,56 @@ class MicCapture(
                 }
             }
         }
+
+        var measuring = factor == 1
+        val probe = ShortArray(captureRate)   // 量的这段时间读到的原始帧（最多一秒的量）
+        var probeFrames = 0
+        var measuredFrames = 0L
+        var measureStart = 0L                 // 第一次读到数据时起算：不算 AudioRecord 起播那几十毫秒
+        while (running) {
+            val n = rec.read(input, 0, inputFrames)
+            if (n < 0) {
+                // close() 先 stop() 再等线程：被 stop 叫醒的 read 回 -3，那不是出错（2026-11-29 实车：上一段的 -3 报到了
+                // 刚开的新一段头上，新一段被当成采集出错关掉了）。
+                if (!running) break
+                readErrors++
+                if (readErrors <= MAX_READ_ERROR_EVENTS) listener.onEvent(Event.ReadFailed(n))
+                if (n == AudioRecord.ERROR_INVALID_OPERATION || n == ERROR_DEAD_OBJECT) break
+                Thread.sleep(READ_ERROR_PAUSE_MILLIS)
+                continue
+            }
+            if (n == 0) continue
+            if (measuring) {
+                val now = android.os.SystemClock.elapsedRealtimeNanos()
+                if (measureStart == 0L) measureStart = now
+                val room = minOf(n, probe.size - probeFrames)
+                if (room > 0) {
+                    System.arraycopy(input, 0, probe, probeFrames, room)
+                    probeFrames += room
+                }
+                measuredFrames += n
+                val elapsed = now - measureStart
+                if (elapsed < MEASURE_NANOS) continue
+                measuring = false
+                val measured = decideRateFactor(measuredFrames, elapsed, captureRate)
+                factor = measured
+                rateFactor = measured
+                effectiveRate = captureRate * factor
+                resampler = if (effectiveRate != format.sampleRate) PcmResampler(effectiveRate, format.sampleRate) else null
+                converted = ShortArray(resampler?.maxOutputFrames(inputFrames) ?: inputFrames)
+                listener.onEvent(Event.Rate(captureRate, measuredFrames, elapsed, effectiveRate))
+                // 量过的这段原样交出去（只是晚了这半秒），之后按量出来的速率处理。
+                var offset = 0
+                while (offset < probeFrames && running) {
+                    val count = minOf(inputFrames, probeFrames - offset)
+                    System.arraycopy(probe, offset, input, 0, count)
+                    accept(count)
+                    offset += count
+                }
+                continue
+            }
+            accept(n)
+        }
         listener.onEvent(Event.Stopped(chunks, readErrors, sinkErrors, peak, silent))
     }
 
@@ -307,6 +362,24 @@ class MicCapture(
     companion object {
         const val CHUNKS_PER_SECOND = 50
         private const val BYTES_PER_SAMPLE = 2
+
+        /**
+         * 这个进程里量到的交出速率倍数（1 或 2）。2026-12-06 实车：E01 上按 16000Hz 开的 AudioRecord 每秒交出 32000 帧。
+         * 量到过 2 倍以后，后面的麦克风段一上来就按 2 倍处理，不再等那半秒。
+         */
+        @Volatile
+        var rateFactor: Int = 1
+            private set
+
+        /** 每段开头量的时长（从第一次读到数据起算）。 */
+        private val MEASURE_NANOS = 500_000_000L
+
+        /** 读到的帧数折成速率是标称的 1.5 倍以上，就当 2 倍。 */
+        fun decideRateFactor(frames: Long, elapsedNanos: Long, nominalRate: Int): Int {
+            if (elapsedNanos <= 0L || nominalRate <= 0) return 1
+            val ratio = frames.toDouble() * 1e9 / (elapsedNanos.toDouble() * nominalRate)
+            return if (ratio >= 1.5) 2 else 1
+        }
 
         /** 开不了要的采样率时依次试的采样率。 */
         val CAPTURE_RATES = listOf(48_000, 16_000, 44_100, 32_000, 8_000)

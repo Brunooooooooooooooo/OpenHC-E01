@@ -318,7 +318,12 @@ class ConnectionController(context: Context) {
         val decision = StartPolicy.decide(trigger, connectionWanted || attempt != null, gateOpen())
         Log.i(TAG, "开始请求（$trigger）：$decision")
         when (decision) {
-            StartDecision.IGNORE -> Unit
+            StartDecision.IGNORE -> if (trigger == StartTrigger.BUTTON && attempt == null && gate.isArmed && connectionWanted) {
+                // 2026-12-06 实车：替车主拔插之后手机认出了，内核里的设备记录却没变，拔线闸门一直关着；界面写着
+                // 「这次插入已经用过」，车主点「开始」三次都没反应。这时点「开始」就替车主再拔插一次，做完直接重连。
+                Log.i(TAG, "还在等拔线重插时车主点了「开始」：替车主拔插一次，做完直接重连")
+                replugForOwner()
+            }
             StartDecision.START -> {
                 gate.disarm()
                 connectionWanted = true
@@ -1003,7 +1008,44 @@ class ConnectionController(context: Context) {
                 null
             }
             for (line in outcome?.text?.lines()?.takeLast(6).orEmpty()) Log.i(TAG, "  $line")
+            // 2026-12-06 实车：断电再上电后手机认出了（11:04:36），但内核里的设备记录没变，闸门看不到「拔下 5 秒」，
+            // 一直没重连（界面停在「这次插入已经用过」）。做完不等闸门，直接重连。
+            onPortRevived("替车主拔插做完了")
         }
+    }
+
+    /** 车主在「等拔线重插」时点了「开始」：替车主拔插一次（数据口断电再上电），做完直接重连；做不了就只重连。 */
+    private var ownerReplugRunning = false
+
+    private fun replugForOwner() {
+        if (ownerReplugRunning) return
+        if (!E01UsbRecovery.canAutoKick()) {
+            onPortRevived("车主点了「开始」")
+            return
+        }
+        ownerReplugRunning = true
+        thread(name = "OpenHC-UsbOwnerReplug", isDaemon = true) {
+            try {
+                val outcome = E01UsbRecovery.autoKick(app, "车主点了「开始」，替车主拔插", null, cutMillis = AUTO_REPLUG_CUT_MS)
+                for (line in outcome.text.lines().takeLast(6)) Log.i(TAG, "  $line")
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "替车主拔插出错：${e.javaClass.simpleName}：${e.message}")
+            }
+            ownerReplugRunning = false
+            onPortRevived("替车主拔插做完了")
+        }
+    }
+
+    /**
+     * USB 口被动过、认出了设备（替车主拔插做完、车主按「恢复 USB 口」认出了）：不等拔线闸门，直接重连。
+     * 2026-12-06 实车：拔线闸门靠「手机从设备列表里消失 5 秒」放行，可数据口断电再上电之后内核里的设备记录没变
+     * （车主拔了线记录还留着，再插才变），闸门一直关着，只能车主自己拔插一次。
+     */
+    fun onPortRevived(why: String) = handler.post {
+        if (attempt != null || !connectionWanted || !gate.isArmed) return@post
+        gate.disarm()
+        Log.i(TAG, "$why：不等拔线闸门了，直接重连")
+        beginAttempt()
     }
 
     private fun gateOpen(): Boolean {
