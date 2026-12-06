@@ -59,6 +59,31 @@ object DisplayPlan {
     /** 设置页列出的固定帧率；0 表示自动。 */
     val FPS_CHOICES: List<Int> = listOf(30, 60)
 
+    /**
+     * 设置页列出的「画布大小」（2026-12-06，E01）：按屏幕实际尺寸的百分之多少声明给手机。100 = 按屏幕实际尺寸（和 [ResolutionChoice.Auto]
+     * 一样）；83 = 5/6（1920x720 的屏是 1600x600），75 = 3/4（1440x540），比例和屏幕一样、画面放大铺满。
+     * 用来换帧率：E01 的视频硬解吞吐固定，1920x720 只解到 31～36 帧，1600x600 估 44～51 帧、1440x540 估 55～63 帧（12-06 实车推算）。
+     */
+    val RESOLUTION_PERCENTS: List<Int> = listOf(100, 83, 75)
+
+    /** [RESOLUTION_PERCENTS] 里各档对应的分数（分子, 分母）；认不出的按 100。 */
+    fun resolutionScale(percent: Int): Pair<Int, Int> = when (percent) {
+        83 -> 5 to 6
+        75 -> 3 to 4
+        else -> 1 to 1
+    }
+
+    /**
+     * [percent] 档的画布：100（和认不出的档位）按屏幕实际尺寸，其余按比例缩小、宽高向下取偶数。
+     * 车机把小画布放大到屏幕上显示，[resolve] 按放大的倍数把 DPI 缩小，界面元素在屏幕上的大小才不变。
+     */
+    fun resolutionFor(screen: ScreenSpec, percent: Int): ResolutionChoice {
+        val scale = resolutionScale(percent)
+        if (scale == 1 to 1) return ResolutionChoice.Auto
+        val (num, den) = scale
+        return ResolutionChoice.Fixed(even(screen.width * num / den), even(screen.height * num / den))
+    }
+
     /** 设置页列出的「界面大小」（声明 DPI 的百分比），第一个是默认。 */
     val UI_SCALE_CHOICES: List<Int> = listOf(100, 85, 75, 65)
 
@@ -67,8 +92,12 @@ object DisplayPlan {
     private const val BASE_DPI = 160.0
     private const val MIN_DPI = 60
 
-    /** 大约几秒一个关键帧。 */
-    const val KEY_FRAME_SECONDS = 2
+    /**
+     * 大约几秒一个关键帧。2026-12-06 从 2 秒改成 1 秒：车机这边丢了帧、换了解码器，要等下一个关键帧才能接着解（协议里没有
+     * 「请马上发关键帧」的消息），E01 上解码器一到动画就排队丢帧，2 秒一个关键帧意味着最多卡 2 秒；有线和无线带宽都够，
+     * 关键帧多花的那点码率无所谓。
+     */
+    const val KEY_FRAME_SECONDS = 1
 
     /** 协议允许声明的关键帧间隔（帧数）。 */
     const val MIN_GOP = 30

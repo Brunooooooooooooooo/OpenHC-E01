@@ -201,7 +201,9 @@ class VideoStatsAndPolicyTest {
         assertEquals(2, VendorLowLatency.keys("OMX.hisi.video.decoder.avc", true).size)
         assertEquals(listOf("vendor.rtc-ext-dec-low-latency.enable" to 1), VendorLowLatency.keys("c2.exynos.h264.decoder", true))
         assertEquals(listOf("vendor.low-latency.enable" to 1), VendorLowLatency.keys("OMX.amlogic.avc.decoder.awesome", true))
-        assertEquals(emptyList(), VendorLowLatency.keys("OMX.MTK.VIDEO.DECODER.AVC", true))
+        // 联发科：车机 libstagefright 认的格式键，转成解码库的低延迟开关（2026-12-06，E01）
+        assertEquals(listOf("vdec-lowlatency" to 1), VendorLowLatency.keys("OMX.MTK.VIDEO.DECODER.AVC", true))
+        assertEquals(listOf("vdec-lowlatency" to 1), VendorLowLatency.keys("OMX.MTK.VIDEO.DECODER.HEVC", false))
         assertEquals(emptyList(), VendorLowLatency.keys("c2.android.avc.decoder", true))
     }
 }

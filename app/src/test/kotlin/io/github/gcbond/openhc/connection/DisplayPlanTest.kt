@@ -16,7 +16,7 @@ class DisplayPlanTest {
         assertEquals(55, display.fps)
         assertEquals(240, display.dpi)
         assertEquals(1.5, display.density)
-        assertEquals(110, display.gop, "默认就声明关键帧间隔：55fps 约 2 秒一个")
+        assertEquals(55, display.gop, "默认就声明关键帧间隔：55fps 约 1 秒一个（2026-12-06 从 2 秒改 1 秒）")
     }
 
     @Test
@@ -39,19 +39,19 @@ class DisplayPlanTest {
 
     @Test
     fun gopFollowsTheDeclaredFps() {
-        assertEquals(60, DisplayPlan.resolve(screen, ResolutionChoice.Fixed(1280, 720), fpsSetting = 30).gop)
-        assertEquals(120, DisplayPlan.resolve(screen, ResolutionChoice.Auto, fpsSetting = 60).gop)
+        assertEquals(30, DisplayPlan.resolve(screen, ResolutionChoice.Fixed(1280, 720), fpsSetting = 30).gop)
+        assertEquals(60, DisplayPlan.resolve(screen, ResolutionChoice.Auto, fpsSetting = 60).gop)
     }
 
     @Test
-    fun gopIsAboutTwoSecondsWithinTheAllowedRange() {
-        assertEquals(120, DisplayPlan.keyFrameInterval(60))
-        assertEquals(96, DisplayPlan.keyFrameInterval(48))
+    fun gopIsAboutOneSecondWithinTheAllowedRange() {
+        assertEquals(60, DisplayPlan.keyFrameInterval(60))
+        assertEquals(48, DisplayPlan.keyFrameInterval(48))
         assertEquals(30, DisplayPlan.keyFrameInterval(15), "正好在下限")
         assertEquals(30, DisplayPlan.keyFrameInterval(10), "不足下限按下限")
         assertEquals(30, DisplayPlan.keyFrameInterval(1))
-        assertEquals(600, DisplayPlan.keyFrameInterval(300), "正好在上限")
-        assertEquals(600, DisplayPlan.keyFrameInterval(500), "超出上限按上限")
+        assertEquals(300, DisplayPlan.keyFrameInterval(300), "正好在上限：1 秒一个")
+        assertEquals(500, DisplayPlan.keyFrameInterval(500), "超出上限按上限")
         assertEquals(600, DisplayPlan.keyFrameInterval(Int.MAX_VALUE), "不会溢出")
         assertFailsWith<IllegalArgumentException> { DisplayPlan.keyFrameInterval(0) }
     }
@@ -85,6 +85,26 @@ class DisplayPlanTest {
         assertFailsWith<IllegalArgumentException> {
             DisplayPlan.resolve(ScreenSpec(0, 1080, 160, 60), ResolutionChoice.Auto, 0)
         }
+    }
+
+    @Test
+    fun canvasSizeChoicesKeepTheScreenAspectRatio() {
+        // E01 的屏：1920x720。100% 按屏幕实际尺寸；83% = 5/6 → 1600x600；75% = 3/4 → 1440x540。
+        val e01 = ScreenSpec(width = 1920, height = 720, densityDpi = 240, autoFps = 60)
+        assertEquals(ResolutionChoice.Auto, DisplayPlan.resolutionFor(e01, 100))
+        assertEquals(ResolutionChoice.Fixed(1600, 600), DisplayPlan.resolutionFor(e01, 83))
+        assertEquals(ResolutionChoice.Fixed(1440, 540), DisplayPlan.resolutionFor(e01, 75))
+        // 认不出的档位按 100。
+        assertEquals(ResolutionChoice.Auto, DisplayPlan.resolutionFor(e01, 50))
+        assertEquals(listOf(100, 83, 75), DisplayPlan.RESOLUTION_PERCENTS)
+        // 奇数边长向下取偶数：1002x602 的 5/6 是 835x501.67 → 834x500。
+        val odd = ScreenSpec(width = 1002, height = 602, densityDpi = 160, autoFps = 60)
+        assertEquals(ResolutionChoice.Fixed(834, 500), DisplayPlan.resolutionFor(odd, 83))
+        val small = DisplayPlan.resolve(e01, DisplayPlan.resolutionFor(e01, 75), fpsSetting = 60, uiScalePercent = 85)
+        assertEquals(1440 to 540, small.width to small.height)
+        assertEquals(60, small.gop)
+        // 画布缩小后 DPI 跟着缩：车机把 1440x540 放大 1.333 倍显示，240 / 1.333 × 85% = 153。
+        assertEquals(153, small.dpi)
     }
 
     @Test

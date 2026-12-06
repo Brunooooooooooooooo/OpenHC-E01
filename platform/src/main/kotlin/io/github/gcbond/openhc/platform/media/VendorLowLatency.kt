@@ -29,6 +29,11 @@ internal object VendorLowLatency {
                 listOf("vendor.rtc-ext-dec-low-latency.enable" to 1)
             name.startsWith("omx.amlogic.") || name.startsWith("c2.amlogic.") ->
                 listOf("vendor.low-latency.enable" to 1)
+            // 联发科（2026-12-06，E01 实车）：安卓 5.1 这代没有标准的低延迟键，但车机自己的 libstagefright 认一个格式键
+            // "vdec-lowlatency"，收到后转成解码库的 OMX.MTK.index.param.video.LowLatencyDecode。不打开时解码器按码流的档位攒
+            // 重排缓冲：实测每帧在解码器里压 7 帧（静止时点按延迟 580 ms，60 帧时 117 ms）。日志里能看到「档位 0」= 这个键配进去了；
+            // 配不进去会自己退回普通档。之前这里联发科是空的，所以车机上一直是普通档。
+            name.startsWith("omx.mtk.") -> listOf("vdec-lowlatency" to 1)
             else -> emptyList()
         }
     }

@@ -364,7 +364,9 @@ class ConnectionController(context: Context) {
         val bluetooth = BluetoothAddressPolicy.choose(DeviceInfo.systemBluetoothAddress(), settings.manualBluetoothAddress)
         val fullScreen = settings.fullScreen
         val display = try {
-            DisplayPlan.resolve(DisplayArea.screenFor(app, fullScreen), ResolutionChoice.Auto, settings.fps, settings.uiScalePercent)
+            val screen = DisplayArea.screenFor(app, fullScreen)
+            // 画布大小：默认按屏幕实际尺寸；设置里可以降到 5/6、3/4 换帧率（2026-12-06，E01 硬解吞吐固定）。
+            DisplayPlan.resolve(screen, DisplayPlan.resolutionFor(screen, settings.resolutionPercent), settings.fps, settings.uiScalePercent)
         } catch (e: IllegalArgumentException) {
             return block(Notice.StartFailed("屏幕参数不对：${e.message}"))
         }
