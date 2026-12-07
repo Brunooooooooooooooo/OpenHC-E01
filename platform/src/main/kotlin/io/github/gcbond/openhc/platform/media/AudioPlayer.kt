@@ -88,8 +88,9 @@ class AudioPlayer(
         }
 
         /** 输出放空，暂停并重新攒数据（手机暂停播放或数据断流）。[count] 是累计次数。 */
-        class Starved(val count: Int) : Event() {
-            override fun toString() = "缓冲放空，暂停并重新攒数据（累计 $count 次）"
+        class Starved(val count: Int, val resumeThresholdMillis: Long = 0L) : Event() {
+            override fun toString() =
+                "缓冲放空，暂停并重新攒数据（累计 $count 次" + (if (resumeThresholdMillis > 0L) "，这次要攒 ${resumeThresholdMillis}ms" else "") + "）"
         }
 
         /** 放空之后重新攒够、又开始出声。 */
@@ -410,7 +411,7 @@ class AudioPlayer(
             starvedWhilePlaying = true
         }
         queue.onStarved()
-        emit(Event.Starved(queue.starvations))
+        emit(Event.Starved(queue.starvations, AudioTuning.millisFor(trackRate, queue.resumeThresholdFrames.toLong())))
     }
 
     private fun reportDrops() {

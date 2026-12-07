@@ -44,6 +44,14 @@ class AudioJitterQueue(
     private var trims = 0
     private var startTrimmed = 0L
 
+    /**
+     * 放空后重新起播的门槛：一开始就是 [startFrames]；短时间内一再放空就每次再抬高一个 [startFrames]，最多到
+     * [MAX_RESUME_STEPS] 个；长时间不放空再降回去。2026-12-07 实车：叫完手机上的语音助手之后，手机把媒体声音改成约每半秒
+     * 集中送一批（总量没少），80ms 的起播门槛撑不到下一批，音乐每半秒断一次，13 秒里断了 22 次。
+     */
+    private var resumeFrames = startFrames
+    private var lastStarvedNanos: Long? = null
+
     /** 最近一次起播（开始往外放）的时刻；起播窗口过了置 null。 */
     private var releasedAt: Long? = null
 
@@ -91,16 +99,18 @@ class AudioJitterQueue(
         val frames = chunk.frames
         buffered += frames
         var droppedNow = 0L
-        if (buffered > maxFrames) {
+        // 硬上限跟着重新起播的门槛抬：门槛抬到 400ms 时，300ms 的旧上限会把刚攒起来的一批直接丢掉，又放空。
+        val limit = maxOf(maxFrames, resumeFrames + resumeFrames / 2)
+        if (buffered > limit) {
             // 从最旧的丢起，至少留下刚放进来的这一块。
-            while (buffered > targetFrames && chunks.size > 1) {
+            while (buffered > floor() && chunks.size > 1) {
                 val old = chunks.removeFirst()
                 buffered -= old.frames
                 droppedNow += old.frames
             }
             dropped += droppedNow
         }
-        if (!releasing && buffered >= startFrames) {
+        if (!releasing && buffered >= resumeFrames) {
             releasing = true
             releasedAt = clockNanos()
         }
@@ -130,15 +140,45 @@ class AudioJitterQueue(
         }
     }
 
-    /** 输出放空了：停止往外放，重新攒够 [startFrames]。已经攒着的数据保留。 */
+    /** 现在放空后要重新攒够多少帧才接着放（见 [resumeFrames] 的说明；没放空过就是 [startFrames]）。 */
+    val resumeThresholdFrames: Int get() = lock.withLock { resumeFrames }
+
+    /**
+     * 输出放空了：停止往外放，重新攒够门槛。已经攒着的数据保留。
+     * 距上一次放空不到 [REPEAT_NANOS]：手机在成批地送，门槛抬一个 [startFrames]（最多 [MAX_RESUME_STEPS] 个）；
+     * 距上一次放空超过 [CALM_NANOS]：已经稳了很久，门槛降回一个 [startFrames]。
+     */
     fun onStarved() {
         lock.withLock {
             if (!releasing) return
             starved++
-            releasing = buffered >= startFrames
+            val now = clockNanos()
+            val last = lastStarvedNanos
+            if (last != null) {
+                val since = now - last
+                resumeFrames = when {
+                    since < REPEAT_NANOS -> minOf(resumeFrames + startFrames, startFrames * MAX_RESUME_STEPS)
+                    since > CALM_NANOS -> maxOf(startFrames, resumeFrames - startFrames)
+                    else -> resumeFrames
+                }
+            }
+            lastStarvedNanos = now
+            releasing = buffered >= resumeFrames
             aboveSince = null
         }
     }
+
+    /** 两次放空隔这么久之内算「一再放空」。 */
+    private val REPEAT_NANOS = TimeUnit.SECONDS.toNanos(2)
+
+    /** 这么久没放空，门槛往回降一级。 */
+    private val CALM_NANOS = TimeUnit.SECONDS.toNanos(30)
+
+    /** 门槛最多抬到起播门槛的这么多倍。 */
+    private val MAX_RESUME_STEPS = 12
+
+    /** 削峰的下限：平时是 [targetFrames]，重新起播的门槛抬高期间是门槛本身（见 [resumeFrames]）。 */
+    private fun floor(): Int = maxOf(targetFrames, resumeFrames)
 
     /** 起播窗口里：高于目标就从最旧的丢起，丢到不低于目标为止（至少留一块）。只在持锁时调用。 */
     private fun trimStartBurst() {
@@ -147,7 +187,8 @@ class AudioJitterQueue(
             releasedAt = null
             return
         }
-        while (chunks.size > 1 && buffered - chunks.first.frames >= targetFrames) {
+        // 门槛抬高期间，攒着的就是下一批到来之前的口粮：只丢到门槛，不丢到目标。
+        while (chunks.size > 1 && buffered - chunks.first.frames >= floor()) {
             val oldest = chunks.removeFirst()
             buffered -= oldest.frames
             startTrimmed += oldest.frames
@@ -156,7 +197,7 @@ class AudioJitterQueue(
 
     /** 取走一块之后：长期高于目标就从最旧的丢起，每次最多约 [trimStepFrames]（至少留一块）。只在持锁时调用。 */
     private fun trimIfStuckHigh() {
-        if (buffered <= targetFrames) {
+        if (buffered <= floor()) {
             aboveSince = null
             return
         }
@@ -168,7 +209,7 @@ class AudioJitterQueue(
         if (chunks.size <= 1) return
         var droppedNow = 0L
         // 至少丢一块；之后再丢会超过每次的上限就停。
-        while (chunks.size > 1 && buffered > targetFrames &&
+        while (chunks.size > 1 && buffered > floor() &&
             (droppedNow == 0L || droppedNow + chunks.first.frames <= trimStepFrames)
         ) {
             val oldest = chunks.removeFirst()

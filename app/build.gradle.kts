@@ -46,8 +46,8 @@ android {
         // E01 适配版构建标识：诊断页显示，避免测错版本
         buildConfigField("String", "BUILD_ID", "\"e01-${System.currentTimeMillis() / 1000}\"")
         // versionCode = 主版本 × 10000 + 次版本 × 100 + 补丁号。
-        versionCode = 260
-        versionName = "0.2.60-e01"
+        versionCode = 261
+        versionName = "0.2.61-e01"
     }
 
     sourceSets {
