@@ -602,6 +602,12 @@ class DmsdpSession(
                 sendRecord(record.module, CarData.TYPE_NAVIGATION_METADATA, CarData.NAVIGATION_METADATA_ACK, out)
                 out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
             }
+            // 518「用户主动断开」（手机 {"isUserDisconnect":0}）：按文档车机要回 {"isUserDisconnect":1}，连接保持着。
+            // 2026-12-07 实车：没回，手机 1.2 秒后把整个连接拆了（车主按手机上的「返回原车」，连接直接没了）。仍然把消息交出去（记日志用）。
+            record.module == CarData.MODULE && record.type == CarData.TYPE_USER_DISCONNECT -> {
+                sendRecord(record.module, CarData.TYPE_USER_DISCONNECT, CarData.USER_DISCONNECT_ACK, out)
+                out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+            }
             // 品牌图标（502）：手机发 {"brandIconData":"PNG"} 来要图标，车机把 PNG 二进制原样回过去（不是 JSON）。
             record.type == CarData.TYPE_BRAND_ICON -> {
                 val icon = config.brandIcon

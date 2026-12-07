@@ -40,6 +40,14 @@ object CarData {
      */
     val MEDIA_METADATA_ACK: ByteArray = "{\"MediaDataResp\":{\"RespCode\":100000}}".toByteArray(Charsets.UTF_8)
     val NAVIGATION_METADATA_ACK: ByteArray = "{\"NavigationDataResp\":{\"RespCode\":100000}}".toByteArray(Charsets.UTF_8)
+    /** 518「用户主动断开」：手机发 `{"isUserDisconnect":0}`（车主在手机上点了「返回原车」这类）。 */
+    const val TYPE_USER_DISCONNECT: Int = 518
+
+    /**
+     * 518 的应答 `{"isUserDisconnect":1}`（华为《数据交互》文档：手机发 isUserDisconnect:0，车机要回 isUserDisconnect:1）。
+     * 2026-12-07 实车：没回，手机 1.2 秒后就把整个连接拆了。
+     */
+    val USER_DISCONNECT_ACK: ByteArray = "{\"isUserDisconnect\":1}".toByteArray(Charsets.UTF_8)
 
     /** 请求位掩码：媒体 | 通话 | 导航（线上见过的值是 7，三样一起要；只要媒体时手机怎么回还没实测）。 */
     const val REQUEST_ALL = 7

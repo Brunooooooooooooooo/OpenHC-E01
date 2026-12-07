@@ -52,4 +52,12 @@ class CarDataTest {
         assertNull(CarData.parseAudioMetadata("[1,2]".toByteArray()))
         assertNull(CarData.parseAudioMetadata(ByteArray(0)))
     }
+
+    /** 518：手机说车主离开了手机投屏，车机要按文档回 isUserDisconnect:1（2026-12-07 实车：没回，手机 1.2 秒后拆连接）。 */
+    @Test
+    fun userDisconnectAckIsWhatTheDocumentSays() {
+        assertEquals(518, CarData.TYPE_USER_DISCONNECT)
+        assertEquals("{\"isUserDisconnect\":1}", String(CarData.USER_DISCONNECT_ACK, Charsets.UTF_8))
+    }
+
 }
