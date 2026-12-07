@@ -960,6 +960,14 @@ class ConnectionController(context: Context) {
             inputTarget = null
         }
         val cause = current.causes.result()
+        // 2026-12-07 实车：carInfo 发不出去（控制传输 -1）而且数据口的供电是关着的——车机过电保护把 usb2 的供电关了没再合上，
+        // 手机靠自己的电还能被认出（HDC 设备），但不响应；清数据、重启应用都没用，直到有人「恢复 USB 口」。
+        // 这时替车主把口断电再上电，做完直接重连（这个进程里最多一回，免得口有硬件问题时反复通电）。
+        val carInfoCut = (cause as? EndCause.Wired)?.reason == WiredEndReason.CAR_INFO_FAILED &&
+            autoReplugs < MAX_AUTO_REPLUGS && connectionWanted && cause !is EndCause.UserStop &&
+            io.github.gcbond.openhc.platform.usb.E01UsbWatch.cutPorts(io.github.gcbond.openhc.platform.usb.E01UsbWatch.powerState ?: "").isNotEmpty() &&
+            E01UsbRecovery.canAutoKick()
+        if (carInfoCut) rescueCutPort(current)
         val keepConnecting = connectionWanted && current.replugRequired && cause !is EndCause.UserStop
         // 等切换时已经拔下够久：不用再等拔线重插。
         val replugPending = current.replugRequired && !current.replugSatisfied
@@ -996,6 +1004,31 @@ class ConnectionController(context: Context) {
     private fun autoReplugWanted(current: Attempt, cause: EndCause): Boolean {
         val wired = cause as? EndCause.Wired ?: return false
         return wired.reason == WiredEndReason.LINK_LOST && autoReplugs < MAX_AUTO_REPLUGS && phonePresent() && E01UsbRecovery.canAutoKick()
+    }
+
+    /**
+     * carInfo 发不出去、数据口的供电又关着（[maybeFinish] 里的判断）：替车主把口断电再上电，做完直接重连（车主点「开始」的意愿还在）。
+     * 调用方在连接收尾的路上：这次连接照常结束（界面上会看到一次「上次连接结束」），供电回来后自动再开始一次。
+     */
+    private fun rescueCutPort(current: Attempt) {
+        autoReplugs++
+        val port = io.github.gcbond.openhc.platform.usb.E01UsbWatch.powerState
+        Log.w(TAG, "carInfo 发不出去，而且数据口的供电关着（$port）：车机过电保护关的。替车主断电再上电（第 $autoReplugs 回），做完直接重连")
+        thread(name = "OpenHC-UsbPortRescue-${current.id}", isDaemon = true) {
+            try {
+                E01UsbRecovery.autoKick(app, "carInfo 发不出去、数据口供电关着，替车主断电再上电", null, cutMillis = AUTO_REPLUG_CUT_MS)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "替数据口断电再上电出错：${e.javaClass.simpleName}：${e.message}")
+            }
+            handler.post {
+                val after = io.github.gcbond.openhc.platform.usb.E01UsbWatch.powerState
+                Log.i(TAG, "数据口断电再上电做完了：$after；${if (attempt == null) "直接重连" else "已经有新的连接在进行，不重复开始"}")
+                if (attempt == null) {
+                    connectionWanted = true
+                    beginAttempt()
+                }
+            }
+        }
     }
 
     /** 替车主拔插：数据口断电 [AUTO_REPLUG_CUT_MS]（比拔线闸门要的 5 秒长）再上电，手机重新认出后闸门放行、自动重连。 */
