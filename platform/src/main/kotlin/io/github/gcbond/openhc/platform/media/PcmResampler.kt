@@ -7,14 +7,18 @@ package io.github.gcbond.openhc.platform.media
  * 跨块保持相位：位置用「输入帧 × 输出采样率」的整数记，不累积浮点误差；上一块最后一个采样留作下一块插值的起点。
  * 输出长度随块变化（例如 44.1kHz → 16kHz 每块 320 或 321 帧），由调用方攒成固定长度。不是线程安全的。
  */
-class PcmResampler(val inputRate: Int, val outputRate: Int) {
+class PcmResampler(val inputRate: Int, val outputRate: Int, firstPosition: Long = 0L) {
     init {
         require(inputRate in 4_000..192_000) { "输入采样率超出范围: $inputRate" }
         require(outputRate in 4_000..192_000) { "输出采样率超出范围: $outputRate" }
     }
 
-    /** 下一个输出采样的位置：以当前块第一帧为 0，单位是 1/[outputRate] 个输入帧；-outputRate 以上表示还落在上一块末尾。 */
-    private var position = 0L
+    /**
+     * 下一个输出采样的位置：以当前块第一帧为 0，单位是 1/[outputRate] 个输入帧；-outputRate 以上表示还落在上一块末尾。
+     * [firstPosition] 是第一块上的起点：默认从第一个采样起；2:1 降采样时传 outputRate / 2，取的就是相邻两个采样中间的点
+     * （两个的平均），见 MicRepair.Mode.AVERAGE。
+     */
+    private var position = firstPosition
     private var previous: Short = 0
     private var hasPrevious = false
 

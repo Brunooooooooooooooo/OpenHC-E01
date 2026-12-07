@@ -174,6 +174,9 @@ object BluetoothAddressProbe {
         return "adapter" to normalized
     }
 
+    /** 只读系统蓝牙适配器自己的地址（换栈试验期间用：这时的系统蓝牙和原车蓝牙地址不同，见 E01BtBridge.systemStack）。 */
+    fun adapterAddress(context: Context): String? = fromAdapter(context)?.first
+
     // 5. root 读 /sys/class/bluetooth/*/address
     private fun fromSysClassViaRoot(context: Context): Pair<String, String>? {
         if (!E01RootShell.isAvailable()) return null

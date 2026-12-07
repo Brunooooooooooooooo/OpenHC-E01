@@ -99,11 +99,12 @@ class MicCapture(
          * 实测的交出速率：2026-12-06 实车（E01，VOICE_COMMUNICATION 16000Hz）每秒交出 100 块（正常 50），微信语音消息
          * 快一倍、被切成碎片，语音助手开头几个字认不出。[nominalRate] 是向系统要的采样率，[frames] 是 [elapsedNanos] 里读到的帧数。
          */
-        class Rate(val nominalRate: Int, val frames: Long, val elapsedNanos: Long, val effectiveRate: Int) : Event() {
+        class Rate(val nominalRate: Int, val frames: Long, val elapsedNanos: Long, val effectiveRate: Int, val repair: String = "") : Event() {
             val ratio: Double get() = frames * 1e9 / (elapsedNanos * nominalRate)
             override fun toString() =
                 "麦克风实测：标称 ${nominalRate}Hz，${elapsedNanos / 1_000_000} 毫秒读到 $frames 帧（${"%.2f".format(java.util.Locale.US, ratio)} 倍）" +
-                    if (effectiveRate == nominalRate) "，速率正常，不重采样" else "，实际按 ${effectiveRate}Hz 交出：重采样成手机要的采样率"
+                    if (effectiveRate == nominalRate) "，速率正常，不重采样" else "，实际按 ${effectiveRate}Hz 交出：重采样成手机要的采样率" +
+                    if (repair.isEmpty()) "" else "；$repair"
         }
 
         internal fun describePeak(peak: Int): String =
@@ -248,9 +249,34 @@ class MicCapture(
         // 每段开头先量 [MEASURE_MILLIS]：交出速率是标称的 2 倍就把它当成 2 倍采样率重采样（每两个采样取一个半）。
         // 这个进程里量到过一次 2 倍，后面的段一上来就按 2 倍处理，不再等。
         var factor = rateFactor
+        var resampler: PcmResampler? = null
+        var converted = ShortArray(inputFrames)
+        // 2026-12-07：两倍帧数的来历有三种（见 MicRepair），修法不同。量到 2 倍之后按数据的形状挑；这个进程里挑过的记着，后面的段直接用。
+        var dropper: MicRepair.BlockDropper? = null
+        val retained = ShortArray(inputFrames)
         var effectiveRate = captureRate * factor
-        var resampler: PcmResampler? = if (effectiveRate != format.sampleRate) PcmResampler(effectiveRate, format.sampleRate) else null
-        var converted = ShortArray(resampler?.maxOutputFrames(inputFrames) ?: inputFrames)
+
+        fun buildPipeline(mode: MicRepair.Mode, period: Int) {
+            dropper = null
+            if (factor == 1) {
+                resampler = if (captureRate != format.sampleRate) PcmResampler(captureRate, format.sampleRate) else null
+                effectiveRate = captureRate
+            } else {
+                when (mode) {
+                    MicRepair.Mode.SAMPLES -> resampler = PcmResampler(captureRate * 2, format.sampleRate)
+                    MicRepair.Mode.AVERAGE -> resampler = PcmResampler(captureRate * 2, format.sampleRate, format.sampleRate / 2L)
+                    MicRepair.Mode.BLOCKS -> {
+                        // 隔一段丢一段之后，留下的就是按标称速率的原始信号。
+                        dropper = MicRepair.BlockDropper(period)
+                        resampler = if (captureRate != format.sampleRate) PcmResampler(captureRate, format.sampleRate) else null
+                    }
+                }
+                effectiveRate = captureRate * factor
+            }
+            converted = ShortArray(resampler?.maxOutputFrames(inputFrames) ?: inputFrames)
+        }
+        lastRepair?.let { (mode, period) -> if (factor == 2) buildPipeline(mode, period) else buildPipeline(MicRepair.Mode.SAMPLES, 0) }
+        if (resampler == null && dropper == null) buildPipeline(MicRepair.Mode.SAMPLES, 0)
         val chunkFrames = format.chunkFrames
         // 重采样后每次产出的帧数不固定，攒够 20ms 再交出。
         val pending = ShortArray(chunkFrames + inputFrames + 2)
@@ -266,8 +292,10 @@ class MicCapture(
         var windowSilent = 0L
 
         fun accept(count: Int) {
-            val produced = resampler?.process(input, count, converted) ?: count
-            System.arraycopy(if (resampler != null) converted else input, 0, pending, pendingFrames, produced)
+            val kept = dropper?.process(input, count, retained) ?: count
+            val source = if (dropper != null) retained else input
+            val produced = resampler?.process(source, kept, converted) ?: kept
+            System.arraycopy(if (resampler != null) converted else source, 0, pending, pendingFrames, produced)
             pendingFrames += produced
             while (pendingFrames >= chunkFrames) {
                 val chunkPeak = peakOf(pending, chunkFrames)
@@ -330,10 +358,17 @@ class MicCapture(
                 val measured = decideRateFactor(measuredFrames, elapsed, captureRate)
                 factor = measured
                 rateFactor = measured
-                effectiveRate = captureRate * factor
-                resampler = if (effectiveRate != format.sampleRate) PcmResampler(effectiveRate, format.sampleRate) else null
-                converted = ShortArray(resampler?.maxOutputFrames(inputFrames) ?: inputFrames)
-                listener.onEvent(Event.Rate(captureRate, measuredFrames, elapsed, effectiveRate))
+                // 2 倍的时候看数据的形状挑修法；量的这半秒里没有声音（全是 0）就按老办法，下一段再量。
+                val analysis = if (factor == 2) MicRepair.analyze(probe, probeFrames) else null
+                if (factor == 2 && peakOf(probe, probeFrames) == 0) {
+                    MicRepair.decide(MicRepair.EVEN_ODD_THRESHOLD, 0, 0.0, 0)
+                } else {
+                    analysis
+                }?.let {
+                    if (factor == 2) lastRepair = it.mode to it.lag
+                }
+                buildPipeline(lastRepair?.first ?: MicRepair.Mode.SAMPLES, lastRepair?.second ?: 0)
+                listener.onEvent(Event.Rate(captureRate, measuredFrames, elapsed, effectiveRate, analysis?.toString() ?: ""))
                 // 量过的这段原样交出去（只是晚了这半秒），之后按量出来的速率处理。
                 var offset = 0
                 while (offset < probeFrames && running) {
@@ -373,6 +408,11 @@ class MicCapture(
 
         /** 每段开头量的时长（从第一次读到数据起算）。 */
         private val MEASURE_NANOS = 500_000_000L
+
+        /** 这个进程里给两倍帧数挑过的修法和重复周期（采样）；没挑过为 null。 */
+        @Volatile
+        internal var lastRepair: Pair<MicRepair.Mode, Int>? = null
+            private set
 
         /** 读到的帧数折成速率是标称的 1.5 倍以上，就当 2 倍。 */
         fun decideRateFactor(frames: Long, elapsedNanos: Long, nominalRate: Int): Int {
