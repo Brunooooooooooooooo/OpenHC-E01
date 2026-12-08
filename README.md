@@ -68,7 +68,6 @@ Android: 5.1 (API 22)
 
 ### 下一步
 
-- 把社区里适配老安卓车机的两个分支（[LinkeZhang/OpenHC](https://github.com/LinkeZhang/OpenHC) 的安卓 4 专用线、[OpenHC-4.4](https://github.com/ma452191078/OpenHC-4.4)）里适用于本车的修复搬过来：声音重复播放、车机主动连手机的重试、通话声音
 - 核对本车实际运行的原车蓝牙程序，重新核对补丁
 
 欢迎其它搭载 E01 车机的车主测试并回传诊断报告，尤其是无线连接这一步。
