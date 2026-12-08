@@ -135,8 +135,8 @@ class MicCapture(
         }
         val opened = open() ?: return false
         val rec = opened.record
-        val echoState = enableEchoCanceler(rec.audioSessionId)
-        val noiseState = enableNoiseSuppressor(rec.audioSessionId)
+        val echoState = if (effectsEnabled) enableEchoCanceler(rec.audioSessionId) else null
+        val noiseState = if (effectsEnabled) enableNoiseSuppressor(rec.audioSessionId) else null
         try {
             rec.startRecording()
         } catch (e: RuntimeException) {
@@ -395,6 +395,14 @@ class MicCapture(
     }
 
     companion object {
+        /**
+         * 回声消除、降噪开不开（设置页「麦克风音效」）。2026-12-08 实车测量（MicProbe，同一段话各录 3 秒）：
+         * 两个都开 峰值 479、平均 -54 dBFS；只开回声消除 峰值 3371、平均 -37 dBFS，而且交出来的是 2 倍的帧（按 32k 给）；
+         * 都不开 峰值 1707、平均 -41 dBFS，交出速率正常（1.02 倍）。降噪把音量压掉了 17 dB，回声消除让帧数翻倍。
+         */
+        @Volatile
+        var effectsEnabled: Boolean = true
+
         const val CHUNKS_PER_SECOND = 50
         private const val BYTES_PER_SAMPLE = 2
 

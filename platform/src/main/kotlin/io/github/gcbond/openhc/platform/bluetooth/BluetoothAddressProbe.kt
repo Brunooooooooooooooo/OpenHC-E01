@@ -1,6 +1,7 @@
 package io.github.gcbond.openhc.platform.bluetooth
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.os.Build
@@ -175,7 +176,16 @@ object BluetoothAddressProbe {
     }
 
     /** 只读系统蓝牙适配器自己的地址（换栈试验期间用：这时的系统蓝牙和原车蓝牙地址不同，见 E01BtBridge.systemStack）。 */
-    fun adapterAddress(context: Context): String? = fromAdapter(context)?.first
+    fun adapterAddress(context: Context): String? {
+        // 2026-12-08 实车：换栈期间经 BluetoothManager 拿不到地址（界面提示要手填）， getDefaultAdapter 那条路在同一个时候读得到。
+        val adapter = BluetoothAdapter.getDefaultAdapter() ?: return null
+        val raw = try {
+            adapter.address
+        } catch (_: Throwable) {
+            return null
+        }
+        return BluetoothAddressValidation.normalize(raw)
+    }
 
     // 5. root 读 /sys/class/bluetooth/*/address
     private fun fromSysClassViaRoot(context: Context): Pair<String, String>? {
