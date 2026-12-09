@@ -100,7 +100,7 @@ internal object DiagnosticsExport {
     const val MAX_UPLOAD_LOG_BYTES = 32L * 1024 * 1024
 
     /** 报告文件名（和 U 盘上的一样）。 */
-    fun reportName(): String = DiagnosticsReport.fileName(SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()))
+    fun reportName(context: Context): String = UploadName.reportName(context)
 
     private fun writeReport(app: Context, out: OutputStream, now: Date, maxLogBytes: Long = Long.MAX_VALUE) {
         val writer = out.bufferedWriter(Charsets.UTF_8)

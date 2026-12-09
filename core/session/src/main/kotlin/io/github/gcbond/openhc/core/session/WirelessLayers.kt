@@ -124,7 +124,11 @@ internal class BluetoothNearbyAdapter(private val session: NearbySession) : Blue
 
     override fun feed(data: ByteArray, offset: Int, length: Int) = convert(session.feed(data, offset, length))
 
-    override fun onTick(nowMillis: Long) = convert(session.onTick(nowMillis))
+    override fun onTick(nowMillis: Long): List<BluetoothOutput> {
+        val out = convert(session.onTick(nowMillis))
+        // 握手超时：把收发统计和握手进度写成一条只进日志的记录，看清是手机没回，还是回了没拼成帧。
+        return if (out.any { it is BluetoothOutput.HandshakeTimedOut }) out + BluetoothOutput.Note("握手超时：${session.handshakeProgress}") else out
+    }
 
     override fun requestAuthChannel(tag: ByteArray) = convert(session.requestAuthChannel(tag))
 

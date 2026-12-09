@@ -109,6 +109,11 @@ class NearbySession(
     private var peerBluetooth: String? = null
     private var sentBluetoothRequest = false
 
+    /** 收到、发出的字节数和帧数（诊断用：握手超时时要分清是手机没回，还是回了没拼成帧）。 */
+    private var receivedBytes = 0L
+    private var receivedFrames = 0L
+    private var sentFrames = 0L
+
     /** 车机发出的认证子通道请求的业务标签（[requestAuthChannel]）；还没发为 null。 */
     private var authRequestTag: ByteArray? = null
     private var authAnswered = false
@@ -116,6 +121,21 @@ class NearbySession(
     /** 本机 deviceId 的 64 位大写十六进制文本，与 [Companion.deviceId] 相同。 */
     val deviceId: String get() = identity.deviceIdHex
 
+    /**
+     * 握手进度的一句话：收发了多少字节、多少帧，握手三要素（版本、摘要、加密）见到了哪些，还有多少字节没拼成帧。
+     * 握手超时时写进日志，用来看清是手机一个字节都没回，还是回了但拼不出帧、只缺某一项
+     * （做法来自 LinkeZhang/OpenHC 的 android4-support 分支 0.2.11，提交 f717731）。
+     */
+    val handshakeProgress: String
+        get() {
+            val missing = buildList {
+                if (seen and SEEN_VERSION == 0) add("版本")
+                if (seen and SEEN_SUMMARY == 0) add("摘要")
+                if (seen and SEEN_ENCRYPTION == 0) add("加密")
+            }
+            return "收到 $receivedBytes 字节 / $receivedFrames 帧，发出 $sentFrames 帧，握手还缺 ${if (missing.isEmpty()) "无" else missing.joinToString("、")}，" +
+                "没拼成帧 ${decoder.buffered} 字节"
+        }
     /** 下次希望 [onTick] 被调用的时间（单调时钟毫秒）；没有待到期的定时时为 null。 */
     val nextTickAtMillis: Long? get() = listOfNotNull(deadline, resendAt).minOrNull()
 
@@ -151,6 +171,7 @@ class NearbySession(
     fun feed(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): List<NearbyAction> {
         check(started) { "先调用 start" }
         if (closed) return emptyList()
+        receivedBytes += length
         decoder.feed(data, offset, length)
         val out = ArrayList<NearbyAction>()
         while (true) {
@@ -161,6 +182,7 @@ class NearbySession(
                 out.add(NearbyEvent.InputDiscarded(e.message ?: "拆帧失败", pending))
                 null
             } ?: break
+            receivedFrames++
             handleFrame(frame, out)
         }
         return out
@@ -512,6 +534,7 @@ class NearbySession(
         } else {
             NearbyFrame.plain(outerType, payload)
         }
+        sentFrames++
         out.add(NearbyAction.Send(frame.encode()))
     }
 

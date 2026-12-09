@@ -92,6 +92,7 @@ class MicParameters(
 /** 一次麦克风数据会话为什么结束。 */
 enum class MicEndReason(val label: String) {
     PEER_TEARDOWN("手机拆除"),
+    PEER_CLOSE("手机关闭麦克风"),
     REPLACED("手机开了新的麦克风会话"),
     PEER_CLOSED("手机关掉了麦克风连接"),
     LISTEN_FAILED("车机开不了端口"),

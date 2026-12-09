@@ -406,6 +406,15 @@ class AudioPlayer(
         if (left > trackRate.toLong() * LOW_WATER_MILLIS / 1000) return
         if (tuning.pauseOnStarve) {
             t.pause()
+            // 暂停后把音轨里还没播的残量丢掉：不丢的话，重新开始放时这块旧数据会被再送一遍，
+            // 表现就是「同一句话重复 / 抢拍」（LinkeZhang/OpenHC android4-support 0.3.5，提交 3b08e10）。
+            try {
+                t.flush()
+            } catch (_: Exception) {
+                // 音轨刚好在释放：忽略。
+            }
+            // flush 之后播放头归零，之后按 framesWritten 算积压要跟着重来。
+            framesWritten = 0
             playing = false
         } else {
             starvedWhilePlaying = true

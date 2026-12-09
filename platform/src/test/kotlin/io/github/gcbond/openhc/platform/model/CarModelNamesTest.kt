@@ -21,6 +21,9 @@ class CarModelNamesTest {
         assertEquals("博瑞", CarModelNames.nameFor("KC2A"))
         assertEquals("领克06", CarModelNames.nameFor("BX11"))
         assertEquals("几何C", CarModelNames.nameFor("GE13"))
+        // 车友的车机（2026-12-08）：几何A Pro 自报 GE1ABQJ。
+        assertEquals("几何A Pro", CarModelNames.nameFor("GE1ABQJ"))
+        assertEquals("几何A Pro", CarModelNames.nameForDevice("GE1ABQJ", "E01"))
     }
 
     /** 实车（2026-12-05）：车型代码在 Build.DEVICE（SX12QJ），Build.MODEL 是平台名 E01。 */

@@ -40,14 +40,16 @@ android {
     compileSdk = libs.versions.compileSdk.get().toInt()
 
     defaultConfig {
-        applicationId = "io.github.gcbond.openhc"
+        // 2026-12-09 车主：包名不再沿用上游的 io.github.gcbond.openhc（和上游、其它分支装在同一台车机上会互相顶掉）。
+        // 只改 applicationId；代码里的包名（namespace）不动。改包名后，旧版本不能覆盖升级：要先退出旧版再卸载，重新配对。
+        applicationId = "com.brunomarz.e01link"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         // E01 适配版构建标识：诊断页显示，避免测错版本
         buildConfigField("String", "BUILD_ID", "\"e01-${System.currentTimeMillis() / 1000}\"")
         // versionCode = 主版本 × 10000 + 次版本 × 100 + 补丁号。
-        versionCode = 263
-        versionName = "0.2.63-e01"
+        versionCode = 264
+        versionName = "0.2.64-e01"
     }
 
     sourceSets {
@@ -78,6 +80,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            // 2026-12-09：E01Link 发出去的都是这种包，有发布密钥时一律用它签名（放在 local.properties 的 openhc.signing 指向的配置里），
+            // 这样每出一版都能覆盖安装；密钥不进仓库。
+            signingProperties?.let { signingConfig = signingConfigs.getByName("release") }
         }
         release {
             isMinifyEnabled = true

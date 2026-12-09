@@ -21,6 +21,7 @@ object CarModelNames {
         "FS11" to "星瑞",   // 车友的车机：FS11GQJ
         "BX11" to "领克06",
         "GE13" to "几何C",
+        "GE1A" to "几何A Pro",   // 车友的车机（2026-12-08）：GE1ABQJ，固件 SWGE1AB1014H7007.00012
     )
 
     const val CODE_LENGTH = 4

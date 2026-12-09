@@ -113,6 +113,12 @@ internal class AudioOutput(
 
     /** 最近一次收到控制连接上的声音的时间（elapsedRealtime）；在 [lock] 里读写。 */
     private var lastControlAudioAt = Long.MIN_VALUE / 2
+
+    /** 最近一次收到数据连接上声音的时间（elapsedRealtime），从没收到过是 [io.github.gcbond.openhc.core.dmsdp.audio.ControlAudioSupersede.NEVER]；在 [lock] 里读写。 */
+    private var lastDataAudioAt = io.github.gcbond.openhc.core.dmsdp.audio.ControlAudioSupersede.NEVER
+
+    /** 因为控制连接那一路是重复的、被丢掉的包数（统计行里显示）。 */
+    private var supersededPackets = 0L
     private var focus: AudioFocusController? = null
     private var closed = false
     private var muted = 0L
@@ -235,8 +241,22 @@ internal class AudioOutput(
                 if (muted == 1L) Log.w(TAG, "[$attemptId] 载荷不像声音（多半还有一层没解开），静音不放；看分帧识别的日志和抓包")
                 return
             }
+            val control = packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)
+            val now = SystemClock.elapsedRealtime()
+            if (control) lastControlAudioAt = now else lastDataAudioAt = now
+            // 数据连接已经在送声音时，控制连接那一路送的是同一份声音，丢掉，免得两个播放器各放一遍（见 ControlAudioSupersede）。
+            if (io.github.gcbond.openhc.core.dmsdp.audio.ControlAudioSupersede.drop(control, now, lastDataAudioAt)) {
+                supersededPackets++
+                if (supersededPackets == 1L) {
+                    // 之前从控制连接建出来的播放器也一起关掉：它里面还攒着同一份声音的旧数据，留着会继续放一遍。
+                    val dup = streams.values.filter { it.key.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID) }
+                    for (stream in dup) streams.remove(stream.key)
+                    stale += dup
+                    Log.i(TAG, "[$attemptId] 数据连接已经在送声音，控制连接那一路是重复的，丢掉不放" + if (dup.isEmpty()) "" else "（关掉控制连接的 ${dup.size} 个播放器）")
+                }
+                return
+            }
             val stream = streamFor(packet, stale) ?: return
-            if (packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)) lastControlAudioAt = SystemClock.elapsedRealtime()
             val target = stream.player
             when (packet.codec) {
                 AudioCodec.PCM -> target.queuePcm(
@@ -250,7 +270,7 @@ internal class AudioOutput(
                 val underruns = target.trackUnderruns?.let { "，音轨欠载 $it 次" } ?: ""
                 Log.i(
                     TAG,
-                    "[$attemptId] ${stream.label()}已送进播放器 ${stream.packets} 包（静音 $muted）；${target.latency ?: "延迟还没测到"}；" +
+                    "[$attemptId] ${stream.label()}已送进播放器 ${stream.packets} 包（静音 $muted${if (supersededPackets > 0) "，控制连接重复丢 $supersededPackets 包" else ""}）；${target.latency ?: "延迟还没测到"}；" +
                         "起播压回丢 ${target.startTrimmedMillis}ms，削峰丢 ${target.trimmedMillis}ms（${target.trimmedChunks} 块），" +
                         "突发超限丢 ${target.droppedMillis}ms，放空 ${target.starvations} 次$underruns",
                 )

@@ -43,4 +43,20 @@ class E01UsbWatchPluggedTest {
         assertTrue(E01UsbWatch.isPlugged("1-1.4 12d1:107e HDC Device"), "ICON 的 usb1 直插手机照算")
         assertFalse(E01UsbWatch.isPlugged("2-1.1 12d1:107e HDC Device"), "别的根集线器不算")
     }
+
+    /** 充电模式的读、改、恢复命令都要过得去车机的调试通道（超过会被截断）。 */
+    @Test
+    fun chargeModeCommandsFit() {
+        val node = io.github.gcbond.openhc.platform.usb.E01UsbChargeMode.DATA_PORT_NODE
+        val other = io.github.gcbond.openhc.platform.usb.E01UsbChargeMode.OTHER_PORT_NODE
+        val commands = listOf(
+            "cat $node 2>&1; echo -; cat $other 2>&1",
+            "echo cdp > $node; cat $node",
+            "echo dcp > $node; cat $node",
+        )
+        for (command in commands) {
+            val size = io.github.gcbond.openhc.platform.wifi.E01RootShell.wrap(command).toByteArray(Charsets.UTF_8).size
+            assertTrue(size <= 220, "太长（$size 字节）：$command")
+        }
+    }
 }

@@ -191,8 +191,9 @@ internal class MicSession(
                 when {
                     trigger.equals(TRIGGER_OPTIONS, ignoreCase = true) -> onTriggerOptions(message)
                     // CLOSE 和 TEARDOWN 一样处理：回 200，关掉对得上的会话。
-                    trigger.equals(TRIGGER_TEARDOWN, ignoreCase = true) || trigger.equals(TRIGGER_CLOSE, ignoreCase = true) ->
-                        onTeardown(message)
+                    trigger.equals(TRIGGER_TEARDOWN, ignoreCase = true) -> onTeardown(message)
+                    // CLOSE 是服务级关闭，DataSessionID 常为 0：按「拆除」处理会对不上当前会话，只回 200 而不关麦克风。
+                    trigger.equals(TRIGGER_CLOSE, ignoreCase = true) -> onClose(message)
                     trigger != null -> unhandled(message, "手机触发了没实现的麦克风操作「${trigger.take(32)}」，没有应答")
                     message.header(AUDIO_PARAMETER) != null -> onAudioParameter(message)
                     else -> unhandled(message, "麦克风服务的 SET_PARAMETER 没有触发字段，没有应答")
@@ -259,6 +260,24 @@ internal class MicSession(
                 note(stream.parameters, "手机重复发麦克风 SETUP，按已开的端口 ${stream.serverPort} 再回 200")
                 out?.let { sendText(setupReply(stream, stream.serverPort), it) }
             }
+        }
+    }
+
+    /**
+     * 手机关闭麦克风（`msdp_trigger_method: CLOSE`，服务级关闭）：回 200、结束当前的麦克风会话、停止采集。
+     * `DataSessionID` 常为 0（不是当前会话的编号），按服务级处理——只要开着的会话就关掉。
+     * 不关的话，上一次的采集一直占着车机麦克风，下次要麦克风就开不了（手机借车机麦克风录视频无声）。
+     * 做法来自 ma452191078/OpenHC-4.4，提交 6069869。
+     */
+    private fun onClose(message: DmsdpMessage) {
+        val sessionId = message.header(DATA_SESSION_ID)?.takeIf { SESSION_ID.matches(it) } ?: "0"
+        val cseq = message.header(CSEQ)
+        if (cseq != null && cseq.length <= MAX_CSEQ_DIGITS && isAsciiDecimal(cseq)) reply(sessionId, cseq)
+        val active = current
+        if (active != null) {
+            end(active, MicEndReason.PEER_CLOSE)
+        } else {
+            note(null, "手机关闭麦克风时没有开着的会话，已回 200")
         }
     }
 
