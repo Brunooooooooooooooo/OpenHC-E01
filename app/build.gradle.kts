@@ -49,8 +49,8 @@ android {
         buildConfigField("String", "BUILD_ID", "\"e01-${System.currentTimeMillis() / 1000}\"")
         // versionCode = 主版本 × 10000 + 次版本 × 100 + 补丁号。
         // 0.2.69：补丁版蓝牙组件 gocsdk-hicar 加了判空（登记监听的函数在主上下文不存在时直接返回），文件指纹随之变化。
-        versionCode = 274
-        versionName = "0.2.74-e01"
+        versionCode = 286
+        versionName = "0.2.86-e01"
     }
 
     sourceSets {
@@ -109,6 +109,9 @@ android {
         resources {
             // BouncyCastle（core:auth 用）和 jspecify 都带了这份 OSGi 清单，打包时重名；安卓用不到 OSGi 清单。
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+            // 2026-12-10：BouncyCastle 的后量子签名 Picnic 带的三张大表（压缩后 1.15 MB）。认证库用的是椭圆曲线和 AES，
+            // 用不到 Picnic；表不进包，相关的类没人调用就不会去读它们。
+            excludes += "org/bouncycastle/pqc/crypto/picnic/*"
         }
     }
 }
