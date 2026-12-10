@@ -49,8 +49,8 @@ android {
         buildConfigField("String", "BUILD_ID", "\"e01-${System.currentTimeMillis() / 1000}\"")
         // versionCode = 主版本 × 10000 + 次版本 × 100 + 补丁号。
         // 0.2.69：补丁版蓝牙组件 gocsdk-hicar 加了判空（登记监听的函数在主上下文不存在时直接返回），文件指纹随之变化。
-        versionCode = 286
-        versionName = "0.2.86-e01"
+        versionCode = 287
+        versionName = "0.2.87-e01"
     }
 
     sourceSets {
