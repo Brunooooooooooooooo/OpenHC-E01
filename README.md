@@ -77,9 +77,6 @@ Android: 5.1 (API 22)
 
 无线连接不受上面数据线限制的影响，可以直接使用。
 
-以下附已经测试的各个版本APK截图
-
-<img width="783" height="1088" alt="image" src="https://github.com/user-attachments/assets/86be935d-53c5-4b66-8c57-9d2a1ec151c6" />
 
 ## 实车截图
 
