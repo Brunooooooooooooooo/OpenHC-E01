@@ -87,7 +87,7 @@ E01Link 正式版
 
 ## 测试须知
 
-[下载安装包](https://gitee.com/BrunoMarz/link-update/releases)（先下载 0.3.20，再在应用里检查更新升级到最新版本）  [进入内测群](https://qm.qq.com/q/ASb2H2qMjQ)使用前请务必查看测试须知。
+[下载安装包](https://pan.quark.cn/s/7a8a4a3ab028)  [进入内测群](https://qm.qq.com/q/ASb2H2qMjQ)使用前请务必查看测试须知。
 
 有线连接对数据线有要求。由于E01车机对于USB数据接口有电流限制（已知吉利ICON为5V 0.5A、星瑞为5V 0.94A），如果直接使用标准USB线缆直插手机，手机端只显示充电，无法发起有效的USB数据连接，会造成有线连接无效。
 
